@@ -21,7 +21,7 @@ on:
 
 jobs:
   build:
-    runs-on: runs-on: macos-26-intel
+    runs-on: macos-26-intel
     timeout-minutes: 45
     defaults:
       run:
