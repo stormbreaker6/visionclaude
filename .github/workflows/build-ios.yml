@@ -38,7 +38,12 @@ jobs:
           META_CLIENT_TOKEN: ${{ secrets.META_CLIENT_TOKEN }}
         run: |
           if [ -z "$META_APP_ID" ] || [ -z "$META_CLIENT_TOKEN" ]; then
-            echo "No Meta secrets set: fine in Developer Mode."
+            # Developer Mode: clear the original author's IDs. Meta's SDK treats MetaAppID 0 as
+            # "no app ID" and skips the app check, which otherwise fails as "configuration invalid".
+            /usr/libexec/PlistBuddy -c "Set :MWDAT:MetaAppID 0" ClaudeVision/Info.plist
+            /usr/libexec/PlistBuddy -c "Set :MWDAT:ClientToken 0" ClaudeVision/Info.plist
+            /usr/libexec/PlistBuddy -c "Print :MWDAT" ClaudeVision/Info.plist
+            echo "No Meta secrets set: using Developer Mode (no app ID)."
             exit 0
           fi
           /usr/libexec/PlistBuddy -c "Set :MWDAT:MetaAppID $META_APP_ID" ClaudeVision/Info.plist
