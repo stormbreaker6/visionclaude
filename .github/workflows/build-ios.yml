@@ -360,6 +360,8 @@ jobs:
           ldid -e "$APP/$EXE"
           mkdir -p Payload
           cp -R "$APP" Payload/
+          # Make every file writable, so Windows sideloaders (iloader) can re-sign the frameworks.
+          chmod -R u+w Payload
           zip -qry VisionClaude.ipa Payload
           ls -lh VisionClaude.ipa
 
