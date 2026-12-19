@@ -63,13 +63,30 @@ function loadOrCreateToken(): string {
 }
 const CHANNEL_TOKEN = process.env.VISIONCLAUDE_TOKEN ?? loadOrCreateToken()
 
+// STORMBREAKER: constant-time token check, and a lockout after repeated wrong tokens.
+import { timingSafeEqual } from 'crypto'
+function sameToken(given: string | null): boolean {
+  if (!given) return false
+  const a = Buffer.from(given), b = Buffer.from(CHANNEL_TOKEN)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+const badTries = new Map<string, { n: number; first: number; until: number }>()
+let currentIp = ''
 function checkAuth(req: Request): boolean {
-  // Check Authorization header: "Bearer <token>"
+  const now = Date.now()
+  const rec = badTries.get(currentIp)
+  if (rec && rec.until > now) return false            // locked out for now
   const authHeader = req.headers.get('authorization')
-  if (authHeader === `Bearer ${CHANNEL_TOKEN}`) return true
-  // Check query param: ?token=<token>
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
   const url = new URL(req.url)
-  if (url.searchParams.get('token') === CHANNEL_TOKEN) return true
+  if (sameToken(bearer) || sameToken(url.searchParams.get('token'))) {
+    badTries.delete(currentIp)
+    return true
+  }
+  const r = rec && now - rec.first < 600_000 ? rec : { n: 0, first: now, until: 0 }
+  r.n += 1
+  if (r.n >= 10) { r.until = now + 600_000; r.n = 0; r.first = now; log(`🔒 10 wrong tokens from ${currentIp}: locked out for 10 minutes`) }
+  badTries.set(currentIp, r)
   return false
 }
 
@@ -135,7 +152,7 @@ async function generateTTS(text: string): Promise<string | undefined> {
     const buf = Buffer.from(await resp.arrayBuffer())
     const name = `tts-${Date.now()}.mp3`
     writeFileSync(join(OUTBOX_DIR, name), buf)
-    return `/files/${name}`
+    return `/files/${name}?token=${CHANNEL_TOKEN}`
   } catch (e) {
     log(`TTS error: ${e}`)
     return undefined
@@ -215,6 +232,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // Handle file attachments
         const files = (args.files as string[] | undefined) ?? []
         if (files[0]) {
+          const { resolve } = await import('path')
+          const real = resolve(files[0])
+          if (!real.startsWith(INBOX_DIR + '/') && !real.startsWith(OUTBOX_DIR + '/')) {
+            throw new Error('attachments are limited to the VisionClaude inbox/outbox folders')
+          }
           mkdirSync(OUTBOX_DIR, { recursive: true })
           const ext = extname(files[0]).toLowerCase()
           const out = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`
@@ -284,8 +306,11 @@ function mime(ext: string) {
 
 Bun.serve({
   port: PORT,
-  hostname: '0.0.0.0',  // allow LAN connections from phone
+  // STORMBREAKER: set VISIONCLAUDE_HOST to your Tailscale IP to listen only there.
+  hostname: process.env.VISIONCLAUDE_HOST ?? '0.0.0.0',
+  maxRequestBodySize: 15 * 1024 * 1024,   // a camera frame is well under this
   async fetch(req, server) {
+    currentIp = server.requestIP(req)?.address ?? 'unknown'
     const url = new URL(req.url)
 
     // ── WebSocket upgrade ───────────────────────────────────────────────
@@ -308,6 +333,7 @@ Bun.serve({
 
     // ── Local IP endpoint ─────────────────────────────────────────────
     if (url.pathname === '/local-ip') {
+      if (!checkAuth(req)) return unauthorized()
       const nets = networkInterfaces()
       const ips: string[] = []
       for (const name of Object.keys(nets)) {
@@ -320,23 +346,19 @@ Bun.serve({
 
     // ── Token endpoint (localhost only — so user can grab it) ────────
     if (url.pathname === '/token') {
-      const reqHost = req.headers.get('host') ?? ''
-      const isLocal = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1')
-      if (!isLocal) {
-        return Response.json({ error: 'token only available from localhost' }, { status: 403 })
-      }
-      return Response.json({ token: CHANNEL_TOKEN })
+      // STORMBREAKER-HARDENED: removed. It trusted the Host header, which anyone can fake.
+      return new Response('404', { status: 404 })
     }
 
     // ── Serve files (TTS audio, attachments) ────────────────────────────
     if (url.pathname.startsWith('/files/')) {
+      if (!checkAuth(req)) return unauthorized()
       const f = url.pathname.slice(7)
       if (f.includes('..') || f.includes('/')) return new Response('bad', { status: 400 })
       try {
         return new Response(readFileSync(join(OUTBOX_DIR, f)), {
           headers: {
             'content-type': mime(extname(f).toLowerCase()),
-            'access-control-allow-origin': '*',
           },
         })
       } catch {
@@ -355,13 +377,13 @@ Bun.serve({
         const form = await req.formData()
         const id = String(form.get('id') ?? nextId())
         const text = String(form.get('text') ?? '')
-        const source = (String(form.get('source') ?? 'iphone')) as 'iphone' | 'rayban'
+        const source = (String(form.get('source')) === 'rayban' ? 'rayban' : 'iphone') as 'iphone' | 'rayban'
         const f = form.get('image') ?? form.get('file')
 
         let image: { path: string; name: string } | undefined
         if (f instanceof File && f.size > 0) {
           mkdirSync(INBOX_DIR, { recursive: true })
-          const ext = extname(f.name).toLowerCase() || '.jpg'
+          const ext = ['.jpg', '.jpeg', '.png', '.heic', '.webp'].includes(extname(f.name).toLowerCase()) ? extname(f.name).toLowerCase() : '.jpg'
           const path = join(INBOX_DIR, `${Date.now()}-${source}${ext}`)
           writeFileSync(path, Buffer.from(await f.arrayBuffer()))
           image = { path, name: f.name }
@@ -378,7 +400,7 @@ Bun.serve({
       return (async () => {
         const body = await req.json() as { text?: string; source?: string; id?: string }
         const id = body.id ?? nextId()
-        const source = (body.source ?? 'iphone') as 'iphone' | 'rayban'
+        const source = (body.source === 'rayban' ? 'rayban' : 'iphone') as 'iphone' | 'rayban'
         const text = body.text ?? ''
         deliver(id, text, source)
         logActivity({ ts: new Date().toISOString(), direction: 'in', source, text: text.slice(0, 100) })
@@ -394,6 +416,7 @@ Bun.serve({
 
     // ── Send iMessage/SMS via AppleScript ──────────────────────────────
     if (url.pathname === '/send-sms' && req.method === 'POST') {
+      if (process.platform !== 'darwin') return new Response('404', { status: 404 })  // STORMBREAKER: Mac-only feature
       if (!checkAuth(req)) return unauthorized()
       try {
         const body = await req.json() as { phone?: string; message?: string }
@@ -497,7 +520,7 @@ Bun.serve({
           image?: string  // base64
         }
         const id = msg.id ?? nextId()
-        const source = (msg.source ?? 'iphone') as 'iphone' | 'rayban'
+        const source = (msg.source === 'rayban' ? 'rayban' : 'iphone') as 'iphone' | 'rayban'
 
         // If image is included as base64, save to disk
         let image: { path: string; name: string } | undefined
@@ -526,9 +549,11 @@ log(`   Health:    http://localhost:${PORT}/health`)
 log(`   Upload:    POST http://localhost:${PORT}/upload`)
 log(`   TTS:       ${ELEVENLABS_KEY ? '✅ ElevenLabs configured' : '❌ No ElevenLabs key'}`)
 log(``)
-log(`   🔐 Channel Token: ${CHANNEL_TOKEN}`)
+log(`   🔐 Channel Token: run vision-token to see it`)
 log(`   Dashboard:  http://localhost:${PORT}`)
 log(`   Enter token in iOS app → Settings → Channel Token`)
 
 // Auto-open dashboard in default browser
-Bun.spawn(['open', `http://localhost:${PORT}`], { stdout: 'ignore', stderr: 'ignore' })
+if (process.platform === 'darwin') {
+  try { Bun.spawn(['open', `http://localhost:${PORT}`], { stdout: 'ignore', stderr: 'ignore' }) } catch {}
+}

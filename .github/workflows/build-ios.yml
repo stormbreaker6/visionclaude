@@ -1,8 +1,6 @@
-# Builds the VisionClaude iPhone app on GitHub's free cloud Mac, for SideStore.
-# Output: VisionClaude.ipa (ad-hoc signed with the glasses entitlements; SideStore re-signs it with your Apple ID).
-#
-# This build also updates VisionClaude to Meta's current glasses SDK (1.2.0), which your glasses run.
-# No secrets are needed: with Developer Mode on in the Meta AI app, the glasses skip Meta's app-ID check.
+# Builds the VisionClaude iPhone app from THIS repository on GitHub's free cloud Mac.
+# Output: VisionClaude.ipa, installed with iLoader (or SideStore).
+# All app changes live in the repo itself (see STORMBREAKER.md); this file only builds and packages.
 # Run it: Actions tab > "Build VisionClaude iPhone app" > Run workflow.
 
 name: Build VisionClaude iPhone app
@@ -10,17 +8,15 @@ name: Build VisionClaude iPhone app
 on:
   workflow_dispatch:
     inputs:
-      bundle_id:
-        description: "Bundle ID (use the one SideStore shows after the first install, if it changed it)"
-        default: "com.claudevision.app"
-        required: true
-      team_id:
-        description: "Your Apple Team ID (shown in SideStore > Settings). Leave blank for the first build."
-        default: ""
-        required: false
+      dat_sdk:
+        description: "Meta glasses SDK. 1.2.0 needs Meta AI app v302+. Pick 1.1.1 if your Meta AI app is v292-v301."
+        type: choice
+        options: ["1.2.0", "1.1.1"]
+        default: "1.2.0"
 
 jobs:
   build:
+    # Intel Macs: the Apple-chip ones were out of capacity for free accounts.
     runs-on: macos-26-intel
     timeout-minutes: 45
     defaults:
@@ -29,313 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      - name: Optional Meta app details
-        env:
-          META_APP_ID: ${{ secrets.META_APP_ID }}
-          META_CLIENT_TOKEN: ${{ secrets.META_CLIENT_TOKEN }}
+      - name: Pick the Meta SDK version
         run: |
-          if [ -z "$META_APP_ID" ] || [ -z "$META_CLIENT_TOKEN" ]; then
-            # Developer Mode: clear the original author's IDs. Meta's SDK treats MetaAppID 0 as
-            # "no app ID" and skips the app check, which otherwise fails as "configuration invalid".
-            /usr/libexec/PlistBuddy -c "Set :MWDAT:MetaAppID 0" ClaudeVision/Info.plist
-            /usr/libexec/PlistBuddy -c "Set :MWDAT:ClientToken 0" ClaudeVision/Info.plist
-            /usr/libexec/PlistBuddy -c "Print :MWDAT" ClaudeVision/Info.plist
-            echo "No Meta secrets set: using Developer Mode (no app ID)."
-            exit 0
-          fi
-          /usr/libexec/PlistBuddy -c "Set :MWDAT:MetaAppID $META_APP_ID" ClaudeVision/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :MWDAT:ClientToken $META_CLIENT_TOKEN" ClaudeVision/Info.plist
+          sed -i '' 's/exactVersion: "[0-9.]*"/exactVersion: "${{ inputs.dat_sdk }}"/' project.yml
+          grep -n exactVersion project.yml
+          xcodebuild -version
 
-      - name: Update to Meta glasses SDK 1.2.0
-        run: |
-          sed -i '' 's/from: "0.5.0"/exactVersion: "1.2.0"/' project.yml
-          sed -i '' 's/iOS: "17.0"/iOS: "17.2"/' project.yml
-          grep -n 'exactVersion: "1.2.0"' project.yml
-          P=ClaudeVision/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices: string _bonjour._tcp" "$P"
-          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes: string bluetooth-central" "$P"
-          cat > ClaudeVision/Services/RayBanManager.swift <<'SWIFT'
-          import Foundation
-          import Combine
-          import UIKit
-          import MWDATCore
-          import MWDATCamera
-
-          // Ported to Meta Wearables Device Access Toolkit 1.2 (DeviceSession + Camera).
-          // Public surface is unchanged, so the rest of VisionClaude needs no edits.
-          @MainActor
-          class RayBanManager: NSObject, ObservableObject, FrameSource {
-
-              // MARK: - FrameSource Protocol
-
-              @Published var latestFrame: Data?
-              @Published var latestImage: UIImage?
-              @Published private(set) var isRunning: Bool = false
-              @Published private(set) var connectionStatus: FrameSourceStatus = .disconnected
-              @Published var frameCount: Int = 0
-
-              let sourceType: FrameSourceType = .rayBan
-
-              // MARK: - State
-
-              @Published var glassesName: String = "Not Connected"
-              @Published var hasActiveDevice: Bool = false
-              @Published var registrationState: String = "unregistered"
-              @Published var isRegistered: Bool = false
-
-              // DAT SDK
-              private var deviceSession: DeviceSession?
-              private var camera: Camera?
-              private var deviceSelector: AutoDeviceSelector?
-              private var sessionStateToken: AnyListenerToken?
-              private var sessionErrorToken: AnyListenerToken?
-              private var streamStateToken: AnyListenerToken?
-              private var frameToken: AnyListenerToken?
-              private var streamErrorToken: AnyListenerToken?
-              private var deviceMonitorTask: Task<Void, Never>?
-              private var registrationTask: Task<Void, Never>?
-
-              private var frameInterval: TimeInterval = 1.0
-              private var jpegQuality: CGFloat = 0.5
-              private var lastCaptureTime: Date = .distantPast
-
-              // MARK: - Configuration
-
-              func configure(frameInterval: TimeInterval = 1.0, jpegQuality: CGFloat = 0.5) {
-                  self.frameInterval = frameInterval
-                  self.jpegQuality = jpegQuality
-              }
-
-              // MARK: - Registration (MUST complete before streaming)
-
-              func startMonitoringRegistration() {
-                  let wearables = Wearables.shared
-                  registrationTask = Task { @MainActor in
-                      for await state in wearables.registrationStateStream() {
-                          self.applyRegistration(state)
-                      }
-                  }
-                  applyRegistration(wearables.registrationState)
-              }
-
-              private func applyRegistration(_ state: RegistrationState) {
-                  switch state {
-                  case .registered:
-                      registrationState = "registered"
-                      isRegistered = true
-                  case .registering:
-                      registrationState = "registering"
-                  default:
-                      registrationState = "unregistered"
-                      isRegistered = false
-                  }
-                  print("[RayBan] Registration: \(registrationState)")
-              }
-
-              func register() async {
-                  guard !isRegistered else { return }
-                  do {
-                      print("[RayBan] Starting registration with Meta AI...")
-                      connectionStatus = .connecting
-                      try await Wearables.shared.startRegistration()
-                  } catch {
-                      print("[RayBan] Registration error: \(error)")
-                      connectionStatus = .error("Registration failed: \(error.localizedDescription)")
-                  }
-              }
-
-              // MARK: - FrameSource Implementation
-
-              func start() throws {
-                  guard !isRunning, deviceSession == nil else { return }
-
-                  applyRegistration(Wearables.shared.registrationState)
-                  guard isRegistered else {
-                      connectionStatus = .error("Tap 'Connect Glasses' in Settings to register with Meta AI first")
-                      Task { await register() }
-                      return
-                  }
-
-                  connectionStatus = .connecting
-                  let wearables = Wearables.shared
-                  let selector = AutoDeviceSelector(wearables: wearables)
-                  self.deviceSelector = selector
-
-                  deviceMonitorTask = Task { @MainActor in
-                      for await device in selector.activeDeviceStream() {
-                          self.hasActiveDevice = device != nil
-                          self.glassesName = device != nil ? "Ray-Ban Meta" : "No Device"
-                      }
-                  }
-
-                  let session: DeviceSession
-                  do {
-                      session = try wearables.createSession(deviceSelector: selector)
-                  } catch {
-                      connectionStatus = .error(error.localizedDescription)
-                      teardown()
-                      return
-                  }
-                  deviceSession = session
-
-                  // Subscribe before start() so no transition is missed.
-                  sessionStateToken = session.statePublisher.listen { [weak self] state in
-                      Task { @MainActor [weak self] in self?.handleSessionState(state) }
-                  }
-                  sessionErrorToken = session.errorPublisher.listen { [weak self] error in
-                      Task { @MainActor [weak self] in
-                          print("[RayBan] Session error: \(error)")
-                          self?.connectionStatus = .error(error.localizedDescription)
-                      }
-                  }
-
-                  do {
-                      try session.start()
-                      print("[RayBan] Device session starting...")
-                  } catch {
-                      connectionStatus = .error(error.localizedDescription)
-                      teardown()
-                  }
-              }
-
-              private func handleSessionState(_ state: DeviceSessionState) {
-                  print("[RayBan] Session state: \(state)")
-                  switch state {
-                  case .started:
-                      if camera == nil { Task { await self.attachCamera() } }
-                  case .stopped:
-                      teardown()
-                  default:
-                      if !isRunning { connectionStatus = .connecting }
-                  }
-              }
-
-              private func attachCamera() async {
-                  guard let session = deviceSession, camera == nil else { return }
-                  let wearables = Wearables.shared
-                  do {
-                      if try await wearables.checkPermissionStatus(.camera) != .granted {
-                          print("[RayBan] Requesting camera permission (opens Meta AI)...")
-                          guard try await wearables.requestPermission(.camera) == .granted else {
-                              connectionStatus = .error("Camera permission denied. Grant it in the Meta AI app.")
-                              return
-                          }
-                      }
-                  } catch {
-                      print("[RayBan] Permission error: \(error)")
-                  }
-
-                  let config = StreamConfiguration(videoCodec: .raw, resolution: .high, frameRate: 30)
-                  do {
-                      guard let newCamera = try session.addCamera(config: config) else {
-                          connectionStatus = .error("Couldn't open the glasses camera. Try again.")
-                          return
-                      }
-                      camera = newCamera
-                      let stream = newCamera.stream
-
-                      streamStateToken = stream.statePublisher.listen { [weak self] state in
-                          Task { @MainActor [weak self] in
-                              guard let self else { return }
-                              print("[RayBan] Stream state: \(state)")
-                              switch state {
-                              case .streaming:
-                                  self.isRunning = true
-                                  self.connectionStatus = .connected
-                              case .stopped:
-                                  self.isRunning = false
-                                  self.camera = nil
-                              default:
-                                  self.connectionStatus = .connecting
-                              }
-                          }
-                      }
-
-                      frameToken = stream.videoFramePublisher.listen { [weak self] (videoFrame: VideoFrame) in
-                          guard let uiImage = videoFrame.makeUIImage() else { return }
-                          Task { @MainActor [weak self] in
-                              guard let self else { return }
-                              self.latestImage = uiImage
-                              self.frameCount += 1
-                              let now = Date()
-                              if now.timeIntervalSince(self.lastCaptureTime) >= self.frameInterval {
-                                  self.lastCaptureTime = now
-                                  if let jpeg = uiImage.jpegData(compressionQuality: self.jpegQuality) {
-                                      self.latestFrame = jpeg
-                                  }
-                              }
-                          }
-                      }
-
-                      streamErrorToken = stream.errorPublisher.listen { [weak self] error in
-                          Task { @MainActor [weak self] in
-                              print("[RayBan] Stream error: \(error)")
-                              self?.connectionStatus = .error(error.localizedDescription)
-                          }
-                      }
-
-                      stream.start()
-                  } catch {
-                      connectionStatus = .error(error.localizedDescription)
-                  }
-              }
-
-              private func teardown() {
-                  sessionStateToken = nil
-                  sessionErrorToken = nil
-                  streamStateToken = nil
-                  frameToken = nil
-                  streamErrorToken = nil
-                  deviceMonitorTask?.cancel()
-                  deviceMonitorTask = nil
-                  camera = nil
-                  deviceSession = nil
-                  deviceSelector = nil
-                  isRunning = false
-                  if case .error = connectionStatus {} else { connectionStatus = .disconnected }
-                  latestFrame = nil
-                  latestImage = nil
-                  glassesName = "Not Connected"
-                  hasActiveDevice = false
-              }
-
-              func stop() {
-                  camera?.stop()
-                  deviceSession?.stop()
-                  teardown()
-                  connectionStatus = .disconnected
-              }
-
-              func consumeFrame() -> Data? {
-                  return latestFrame
-              }
-
-              func cleanup() {
-                  stop()
-                  registrationTask?.cancel()
-                  registrationTask = nil
-              }
-          }
-          SWIFT
-          head -8 ClaudeVision/Services/RayBanManager.swift
-          cat > VisionClaude.entitlements <<'ENT'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>com.apple.developer.networking.HotspotConfiguration</key>
-            <true/>
-            <key>com.apple.developer.networking.wifi-info</key>
-            <true/>
-          </dict>
-          </plist>
-          ENT
-          plutil -lint VisionClaude.entitlements
-
-      - name: Regenerate the Xcode project
+      - name: Generate the Xcode project
         run: |
           brew install xcodegen ldid
           xcodegen generate
@@ -343,30 +39,21 @@ jobs:
       - name: Build (unsigned)
         run: |
           set -o pipefail
-          xcodebuild \
-            -project ClaudeVision.xcodeproj \
-            -scheme ClaudeVision \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
-            DEVELOPMENT_TEAM="${{ inputs.team_id }}" \
+          xcodebuild -project ClaudeVision.xcodeproj -scheme ClaudeVision -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tee build.log | grep -E "error:|warning: .*RayBan|BUILD (SUCCEEDED|FAILED)" || true
-          grep -q "BUILD SUCCEEDED" build.log || { echo "::error::Build failed. Download the build-log artifact and send it to Claude."; exit 1; }
+            build | tee build.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
+          grep -q "BUILD SUCCEEDED" build.log || { echo "::error::Build failed. Download the build-log artifact."; exit 1; }
 
-      - name: Package as .ipa (with glasses Wi-Fi entitlements)
+      - name: Package as .ipa
         run: |
           APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
           test -n "$APP" || { echo "::error::No .app was produced"; exit 1; }
           EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          # Wi-Fi entitlements the glasses camera stream needs; iLoader/SideStore re-sign with your Apple ID.
           ldid -SVisionClaude.entitlements "$APP/$EXE"
-          ldid -e "$APP/$EXE"
-          mkdir -p Payload
-          cp -R "$APP" Payload/
-          # Make every file writable, so Windows sideloaders (iloader) can re-sign the frameworks.
-          chmod -R u+w Payload
+          mkdir -p Payload && cp -R "$APP" Payload/
+          chmod -R u+w Payload     # so Windows sideloaders can re-sign the frameworks
           zip -qry VisionClaude.ipa Payload
           ls -lh VisionClaude.ipa
 
