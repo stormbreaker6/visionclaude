@@ -8,23 +8,41 @@ class AudioSessionManager {
         setupNotifications()
     }
 
-    /// Configure for voice chat with Bluetooth mic support (Meta Ray-Ban glasses)
+    /// STORMBREAKER: true only while the Ray-Ban glasses are the chosen source.
+    /// In iPhone mode the phone's own mic and speaker are used, even if the glasses
+    /// are switched on nearby (before, iOS sent mic and voice replies to the glasses).
+    var useGlassesAudio = false
+
+    /// Configure for voice chat: glasses mic/speakers in glasses mode, phone otherwise.
     func configureForVoiceChat() throws {
         let session = AVAudioSession.sharedInstance()
 
         // .allowBluetooth = HFP (Hands-Free Profile) — enables Bluetooth MIC INPUT
         // .allowBluetoothA2DP = A2DP — high-quality Bluetooth OUTPUT only
         // .defaultToSpeaker = fallback to speaker when no Bluetooth connected
-        // We need BOTH for glasses: mic input (HFP) + audio output (A2DP)
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-        )
+        let options: AVAudioSession.CategoryOptions = useGlassesAudio
+            ? [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            : [.defaultToSpeaker]
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         try session.setActive(true)
 
-        // If Ray-Ban glasses are connected via Bluetooth, prefer their mic
-        routeToBluetoothMicIfAvailable()
+        if useGlassesAudio {
+            routeToBluetoothMicIfAvailable()
+        } else {
+            routeToBuiltInMic()
+        }
+    }
+
+    /// Prefer the iPhone's own microphone.
+    func routeToBuiltInMic() {
+        let session = AVAudioSession.sharedInstance()
+        guard let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+        do {
+            try session.setPreferredInput(builtIn)
+            print("[Audio] Using iPhone mic")
+        } catch {
+            print("[Audio] Failed to select iPhone mic: \(error)")
+        }
     }
 
     /// Route audio input to Bluetooth mic (glasses) if available

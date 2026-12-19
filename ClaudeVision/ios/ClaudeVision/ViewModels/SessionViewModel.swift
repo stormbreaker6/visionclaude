@@ -87,6 +87,20 @@ class SessionViewModel: ObservableObject {
         bridge.$mode
             .receive(on: RunLoop.main)
             .assign(to: &$connectionMode)
+
+        // STORMBREAKER: QR Scanner mode needs the camera running; other modes don't.
+        modeManager.$activeMode
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] mode in
+                guard let self, self.isConnected, !self.isProcessing else { return }
+                if mode.id == "qr_scanner" {
+                    self.startActiveFrameSource()
+                } else {
+                    self.stopActiveFrameSource()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Bridge Callbacks
@@ -105,8 +119,9 @@ class SessionViewModel: ObservableObject {
                     self.state = .speaking
                     self.speechManager.playRemoteAudio(url: url) { [weak self] in
                         Task { @MainActor in
-                            guard let self, self.isConnected, self.state == .speaking else { return }
-                            self.startListening()
+                            // STORMBREAKER: mic stays off until you ask again
+                            guard let self, self.state == .speaking else { return }
+                            self.state = self.isConnected ? .idle : .disconnected
                         }
                     }
                 } else {
@@ -125,7 +140,9 @@ class SessionViewModel: ObservableObject {
                     self.state = .idle
                     self.errorMessage = nil
                     try? AudioSessionManager.shared.configureForVoiceChat()
-                    self.startActiveFrameSource()
+                    // STORMBREAKER: the camera only runs while answering a question
+                    // (or all the time in QR Scanner mode, which needs it to scan).
+                    if self.keepCameraOn { self.startActiveFrameSource() }
                 }
             }
         }
@@ -221,9 +238,46 @@ class SessionViewModel: ObservableObject {
 
     // MARK: - Frame Source
 
+    /// STORMBREAKER: only QR Scanner mode keeps the camera running continuously.
+    var keepCameraOn: Bool { modeManager.activeMode.id == "qr_scanner" }
+
+    private func stopActiveFrameSource() {
+        cameraManager.stop()
+        rayBanManager.stop()
+        if activeFrameSource == .iPhone { frameSourceStatus = .disconnected }
+    }
+
+    /// Turn the chosen camera on, wait for one fresh photo, then turn it off again.
+    private func captureFrameOnDemand() async -> Data? {
+        let wasRunning = activeFrameSource == .iPhone ? cameraManager.isRunning : rayBanManager.isRunning
+        if !wasRunning {
+            cameraManager.latestFrame = nil
+            rayBanManager.latestFrame = nil
+            startActiveFrameSource()
+        }
+        // The glasses need a few seconds to connect; the phone camera needs a moment
+        // for exposure, so the first frame is skipped.
+        let timeout: TimeInterval = activeFrameSource == .iPhone ? 4 : 15
+        if !wasRunning && activeFrameSource == .iPhone {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            cameraManager.latestFrame = nil
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var frame: Data?
+        while Date() < deadline {
+            frame = activeFrameSource == .iPhone ? cameraManager.consumeFrame() : rayBanManager.consumeFrame()
+            if frame != nil { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        if !wasRunning && !keepCameraOn { stopActiveFrameSource() }
+        return frame
+    }
+
     private func switchFrameSource() {
         cameraManager.stop()
         rayBanManager.stop()
+        AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
+        try? AudioSessionManager.shared.configureForVoiceChat()
 
         if activeFrameSource == .rayBan {
             // Reconfigure audio session for Bluetooth, then route mic
@@ -235,13 +289,8 @@ class SessionViewModel: ObservableObject {
                     AudioSessionManager.shared.routeToBluetoothMicIfAvailable()
                 }
             }
-            if isConnected && !speechManager.isListening {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                    self?.startListening()
-                }
-            }
         }
-        startActiveFrameSource()
+        if keepCameraOn { startActiveFrameSource() }
     }
 
     private func startActiveFrameSource() {
@@ -330,6 +379,8 @@ class SessionViewModel: ObservableObject {
         guard !isProcessing else { return }
         isProcessing = true
 
+        // STORMBREAKER: one question per tap — the mic turns off once you've asked.
+        speechManager.stopListening()
         transcript.append(TranscriptMessage(role: .user, text: text))
         currentTranscription = ""
         state = .thinking
@@ -339,17 +390,9 @@ class SessionViewModel: ObservableObject {
         let modeContext = modeManager.activeMode.systemPrompt
         let fullText = "[Mode: \(modeManager.activeMode.name)] \(modeContext)\n\nUser: \(text)"
 
-        // Grab latest frame
-        var image: Data?
-        let source: String
-        switch activeFrameSource {
-        case .iPhone:
-            image = cameraManager.consumeFrame()
-            source = "iphone"
-        case .rayBan:
-            image = rayBanManager.consumeFrame()
-            source = "rayban"
-        }
+        // STORMBREAKER: take one photo now (camera is off between questions)
+        let image: Data? = await captureFrameOnDemand()
+        let source: String = activeFrameSource == .iPhone ? "iphone" : "rayban"
 
         if bridge.mode == .channel {
             // Channel mode: send via WebSocket or HTTP upload
@@ -395,8 +438,8 @@ class SessionViewModel: ObservableObject {
             .first()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.isConnected, self.state == .speaking else { return }
-                self.startListening()
+                guard let self, self.state == .speaking else { return }
+                self.state = self.isConnected ? .idle : .disconnected
             }
             .store(in: &cancellables)
     }

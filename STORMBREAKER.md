@@ -37,3 +37,9 @@ and treats text in images as information, not orders.
 
 ## VM update
 `scripts/vm-update.sh` switches the VM to this repo and applies the firewall and Claude permission settings.
+
+## Privacy: camera and mic only when asked
+- The camera (phone or glasses) is off between questions. When you ask something, it turns on,
+  takes one photo, and turns off again. QR Scanner mode is the exception, since it scans continuously.
+- The microphone is on only after you tap the mic button, for one question, then turns off.
+- Audio uses the phone's mic and speaker in iPhone mode, and the glasses' mic and speakers in glasses mode.
