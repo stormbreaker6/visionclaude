@@ -441,7 +441,7 @@ struct SettingsView: View {
                 if !rayBanManager.isRegistered {
                     Text("Tap 'Connect Glasses via Meta AI' to register. This will open the Meta AI app for approval.")
                 } else {
-                    Text("Registered but stream not active. Make sure glasses are powered on with hinges open, and Developer Mode is enabled.")
+                    Text("Registered. For privacy the glasses camera stays off and turns on only when you ask a question, so \"Off until you ask\" is normal. Keep the glasses on with the hinges open and Developer Mode on.")
                 }
             } else {
                 Text("Pair your Meta Ray-Ban smart glasses to use their camera as a live video source.")

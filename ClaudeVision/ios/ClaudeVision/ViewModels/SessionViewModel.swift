@@ -39,6 +39,11 @@ class SessionViewModel: ObservableObject {
     }
     @Published var frameSourceStatus: FrameSourceStatus = .disconnected
     @Published var rayBanFrame: UIImage?
+    /// STORMBREAKER: true only while the phone camera is actually running, so the
+    /// screen goes back to black (instead of a frozen last photo) when it stops.
+    @Published var iPhoneCameraLive: Bool = false
+    /// True from the moment you tap the mic until that one question is sent.
+    private var awaitingVoiceQuestion = false
 
     // Mode system
     @Published var modeManager = ModeManager()
@@ -69,6 +74,10 @@ class SessionViewModel: ObservableObject {
         rayBanManager.$latestImage
             .receive(on: RunLoop.main)
             .assign(to: &$rayBanFrame)
+
+        cameraManager.$isRunning
+            .receive(on: RunLoop.main)
+            .assign(to: &$iPhoneCameraLive)
 
         // Forward Ray-Ban connection status
         rayBanManager.$connectionStatus
@@ -257,7 +266,7 @@ class SessionViewModel: ObservableObject {
         }
         // The glasses need a few seconds to connect; the phone camera needs a moment
         // for exposure, so the first frame is skipped.
-        let timeout: TimeInterval = activeFrameSource == .iPhone ? 4 : 15
+        let timeout: TimeInterval = activeFrameSource == .iPhone ? 4 : 25
         if !wasRunning && activeFrameSource == .iPhone {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             cameraManager.latestFrame = nil
@@ -269,13 +278,21 @@ class SessionViewModel: ObservableObject {
             if frame != nil { break }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        if !wasRunning && !keepCameraOn { stopActiveFrameSource() }
+        if !wasRunning && !keepCameraOn {
+            stopActiveFrameSource()
+            cameraManager.latestImage = nil
+            rayBanManager.latestImage = nil
+        }
+        if frame == nil && activeFrameSource == .rayBan {
+            errorMessage = "Couldn't get a photo from the glasses (\(rayBanManager.glassesName)). Sent your question without it."
+        }
         return frame
     }
 
     private func switchFrameSource() {
         cameraManager.stop()
         rayBanManager.stop()
+        frameSourceStatus = .disconnected
         AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
         try? AudioSessionManager.shared.configureForVoiceChat()
 
@@ -326,6 +343,7 @@ class SessionViewModel: ObservableObject {
 
     func toggleListening() {
         if speechManager.isListening {
+            awaitingVoiceQuestion = false
             speechManager.stopListening()
             state = .idle
         } else {
@@ -339,6 +357,7 @@ class SessionViewModel: ObservableObject {
         }
         do {
             try speechManager.startListening()
+            awaitingVoiceQuestion = true
             state = .listening
             errorMessage = nil
         } catch {
@@ -353,7 +372,18 @@ class SessionViewModel: ObservableObject {
 
         speechManager.onSpeechPause = { [weak self] text in
             Task { @MainActor in
-                await self?.handleUserSpeech(text)
+                // STORMBREAKER: only a question you tapped the mic for is sent.
+                guard let self, self.awaitingVoiceQuestion else { return }
+                self.awaitingVoiceQuestion = false
+                await self.handleUserSpeech(text)
+            }
+        }
+
+        speechManager.onListeningTimedOut = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.state == .listening else { return }
+                self.awaitingVoiceQuestion = false
+                self.state = self.isConnected ? .idle : .disconnected
             }
         }
 
@@ -361,6 +391,7 @@ class SessionViewModel: ObservableObject {
 
         NotificationCenter.default.publisher(for: .audioInterruptionBegan)
             .sink { [weak self] _ in
+                self?.awaitingVoiceQuestion = false
                 self?.speechManager.stopListening()
                 self?.speechManager.stopSpeaking()
                 self?.state = .idle
@@ -390,8 +421,10 @@ class SessionViewModel: ObservableObject {
         let modeContext = modeManager.activeMode.systemPrompt
         let fullText = "[Mode: \(modeManager.activeMode.name)] \(modeContext)\n\nUser: \(text)"
 
-        // STORMBREAKER: take one photo now (camera is off between questions)
-        let image: Data? = await captureFrameOnDemand()
+        // STORMBREAKER: take one photo only if the question needs to see something
+        // (QR Scanner mode always does). Otherwise the camera stays off.
+        let wantsPhoto = keepCameraOn || Self.questionNeedsPhoto(text)
+        let image: Data? = wantsPhoto ? await captureFrameOnDemand() : nil
         let source: String = activeFrameSource == .iPhone ? "iphone" : "rayban"
 
         if bridge.mode == .channel {
@@ -429,6 +462,23 @@ class SessionViewModel: ObservableObject {
             }
             isProcessing = false
         }
+    }
+
+    /// Simple word check: does this question ask about something in front of you?
+    static func questionNeedsPhoto(_ text: String) -> Bool {
+        let t = " " + text.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9' ]", with: " ", options: .regularExpression) + " "
+        let phrases = [
+            " look", " see ", " seeing", " saw ", " watch", " this ", " this?", " these ", " those ",
+            " here ", " in front", " holding", " hold ", " read ", " reading", " scan", " identify",
+            " recognize", " recognise", " picture", " photo", " image", " camera", " screen",
+            " display", " monitor", " label", " sign ", " error", " message on", " show ",
+            " what is it", " what's it", " what's that", " what is that", " who is that",
+            " which one", " color", " colour", " wrong with", " broken", " damaged", " fix it",
+            " fix this", " plugged", " cable", " port ", " led", " light ", " blinking",
+            " translate", " model number", " serial", " barcode", " qr ", " code on",
+        ]
+        return phrases.contains { t.contains($0) }
     }
 
     private func observeSpeechCompletion() {

@@ -157,7 +157,12 @@ struct ContentView: View {
     @ViewBuilder
     private var cameraLayer: some View {
         if viewModel.activeFrameSource == .iPhone {
-            CameraPreviewView(session: viewModel.cameraManager.captureSession)
+            // STORMBREAKER: a stopped camera would leave its last photo frozen on screen.
+            if viewModel.iPhoneCameraLive {
+                CameraPreviewView(session: viewModel.cameraManager.captureSession)
+            } else {
+                Color.black
+            }
         } else {
             ZStack {
                 RayBanVideoView(rayBanManager: viewModel.rayBanManager)
@@ -733,8 +738,9 @@ struct RayBanVideoView: UIViewRepresentable {
             guard let manager else { return }
             // Read latestImage directly — UIKit image view swap is near-zero cost
             Task { @MainActor in
-                if let image = manager.latestImage {
-                    self.imageView.image = image
+                // nil clears the screen when the glasses camera turns off
+                if self.imageView.image !== manager.latestImage {
+                    self.imageView.image = manager.latestImage
                 }
             }
         }

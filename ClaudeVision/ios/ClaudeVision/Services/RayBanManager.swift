@@ -67,6 +67,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .registered:
             registrationState = "registered"
             isRegistered = true
+            // Registration finished: don't leave the status stuck on "Connecting..."
+            if case .connecting = connectionStatus, deviceSelector == nil {
+                connectionStatus = .disconnected
+            }
         case .registering:
             registrationState = "registering"
         default:

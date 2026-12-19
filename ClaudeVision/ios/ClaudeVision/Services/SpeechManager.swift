@@ -143,9 +143,15 @@ class SpeechManager: NSObject, ObservableObject {
 
     // Pause detection
     private var silenceTimer: Timer?
+    // STORMBREAKER: each tap gets its own id, so late callbacks from an old
+    // recognition can never send a question you didn't ask.
+    private var listenGeneration = 0
+    private var maxListenTimer: Timer?
+    private let maxListenTime: TimeInterval = 20
     private var pauseThreshold: TimeInterval = 1.5
     var onSpeechPause: ((String) -> Void)?
     var onSpeechFinished: (() -> Void)?
+    var onListeningTimedOut: (() -> Void)?
 
     override init() {
         super.init()
@@ -228,9 +234,11 @@ class SpeechManager: NSObject, ObservableObject {
         audioEngine.prepare()
         try audioEngine.start()
 
+        listenGeneration += 1
+        let generation = listenGeneration
         recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isListening, generation == self.listenGeneration else { return }
                 if let result {
                     self.transcribedText = result.bestTranscription.formattedString
                     self.resetSilenceTimer()
@@ -242,11 +250,28 @@ class SpeechManager: NSObject, ObservableObject {
 
         isListening = true
         transcribedText = ""
+
+        // Never leave the mic on: stop after maxListenTime even if nothing was said.
+        maxListenTimer?.invalidate()
+        maxListenTimer = Timer.scheduledTimer(withTimeInterval: maxListenTime, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isListening, generation == self.listenGeneration else { return }
+                if self.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.stopListening()
+                    self.onListeningTimedOut?()
+                } else {
+                    self.handleSpeechPause()
+                }
+            }
+        }
     }
 
     func stopListening() {
+        listenGeneration += 1
         silenceTimer?.invalidate()
         silenceTimer = nil
+        maxListenTimer?.invalidate()
+        maxListenTimer = nil
         audioEngine.stop()
         audioEngine.inputNode.removeTap(onBus: 0)
         recognitionRequest?.endAudio()
@@ -254,12 +279,17 @@ class SpeechManager: NSObject, ObservableObject {
         recognitionTask?.cancel()
         recognitionTask = nil
         isListening = false
+        transcribedText = ""
     }
 
     private func resetSilenceTimer() {
         silenceTimer?.invalidate()
+        let generation = listenGeneration
         silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseThreshold, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.handleSpeechPause() }
+            Task { @MainActor in
+                guard let self, self.isListening, generation == self.listenGeneration else { return }
+                self.handleSpeechPause()
+            }
         }
     }
 

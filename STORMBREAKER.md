@@ -41,5 +41,10 @@ and treats text in images as information, not orders.
 ## Privacy: camera and mic only when asked
 - The camera (phone or glasses) is off between questions. When you ask something, it turns on,
   takes one photo, and turns off again. QR Scanner mode is the exception, since it scans continuously.
+- A photo is taken only when the question is about something in front of you (words like
+  "look", "this", "read", "screen", "error", "what is that"). Other questions are sent without one.
 - The microphone is on only after you tap the mic button, for one question, then turns off.
+  Late speech-recognition results are ignored, and the mic gives up after 20 seconds of silence.
+- The screen goes black when the camera turns off, instead of showing the last photo.
+- Glasses status "Off until you ask" is normal: the glasses camera starts only for a question.
 - Audio uses the phone's mic and speaker in iPhone mode, and the glasses' mic and speakers in glasses mode.
