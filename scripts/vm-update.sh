@@ -29,7 +29,14 @@ say "3/5  Firewall: port 18790 only reachable over Tailscale (SSH stays open on 
 sudo apt-get install -y ufw >/dev/null
 sudo ufw allow OpenSSH >/dev/null
 sudo ufw allow 41641/udp >/dev/null
-sudo ufw allow in on tailscale0 to any port 18790 proto tcp >/dev/null
+# Only your phone: run as  PHONE_IP=100.x.x.x bash vm-update.sh  (find it with: tailscale status)
+if [ -n "${PHONE_IP:-}" ]; then
+  sudo ufw delete allow in on tailscale0 to any port 18790 proto tcp >/dev/null 2>&1 || true
+  sudo ufw status | grep -q "18790/tcp on tailscale0.*ALLOW IN.*$PHONE_IP" || \
+    sudo ufw insert 1 allow in on tailscale0 from "$PHONE_IP" to any port 18790 proto tcp >/dev/null
+elif ! sudo ufw status | grep -q "18790/tcp on tailscale0.*ALLOW IN.*100\."; then
+  sudo ufw allow in on tailscale0 to any port 18790 proto tcp >/dev/null
+fi
 sudo ufw deny 18790/tcp >/dev/null
 sudo ufw --force enable
 sudo ufw status | sed -n '1,20p'
