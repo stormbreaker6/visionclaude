@@ -34,3 +34,6 @@ and treats text in images as information, not orders.
 `Models/ClaudeConfig.swift` keeps the channel token and ElevenLabs key in the iOS Keychain
 (this device only, not in backups) instead of UserDefaults. Older settings move over automatically on first launch.
 `Services/ClaudeBridge.swift` no longer prints the token-bearing WebSocket URL to the device log.
+
+## VM update
+`scripts/vm-update.sh` switches the VM to this repo and applies the firewall and Claude permission settings.
