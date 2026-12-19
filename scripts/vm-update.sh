@@ -46,8 +46,9 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 json.dump(d, open(p, "w"), indent=2)
 print("   blocked for Claude:", ", ".join(deny))
 PY
-sed -i 's/ --dangerously-load-development-channels/ --permission-mode dontAsk --dangerously-load-development-channels/; s/--permission-mode dontAsk --permission-mode dontAsk/--permission-mode dontAsk/' "$HOME/.local/bin/vision-start"
-grep -q -- "--permission-mode dontAsk" "$HOME/.local/bin/vision-start" && echo "   vision-start now uses --permission-mode dontAsk"
+
+install -m 755 "$SRC/scripts/vision-start" "$HOME/.local/bin/vision-start"
+echo "   vision-start now answers the development-channel prompt by itself"
 
 say "5/5  Restart"
 "$HOME/.local/bin/vision-stop" || true
@@ -56,7 +57,6 @@ sleep 2
 cat <<'MSG'
 
 Done. Now run:  vision-attach
-Answer the development-channel prompt (option 1) if it appears, check the bottom line no longer
-says "auto mode on", then leave with Ctrl-b then d.
+Check the bottom line no longer says "auto mode on", then leave with Ctrl-b then d.
 Your token and the iPhone app settings stay the same.
 MSG

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Starts Claude Code with the VisionClaude channel inside tmux (it needs a terminal to live in),
+# then answers the "Loading development channels" question that Claude Code asks on every start.
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+SESSION=vision
+WORK="$HOME/stormbreaker-claude"
+tmux has-session -t "$SESSION" 2>/dev/null && { echo "Already running. See it with: vision-attach"; exit 0; }
+tmux new-session -d -s "$SESSION" -c "$WORK" \
+  "claude --permission-mode dontAsk --dangerously-load-development-channels server:visionclaude"
+# Wait up to 60 s for the question, then pick option 1 ("I am using this for local development").
+for i in $(seq 1 60); do
+  if tmux capture-pane -pt "$SESSION" 2>/dev/null | grep -q "I am using this for local development"; then
+    sleep 1; tmux send-keys -t "$SESSION" Enter; echo "Answered the development-channel prompt."; break
+  fi
+  tmux has-session -t "$SESSION" 2>/dev/null || { echo "Claude Code exited. Run it by hand to see why."; exit 1; }
+  sleep 1
+done
+echo "Started. See it with: vision-attach   (leave it with Ctrl-b then d)"
