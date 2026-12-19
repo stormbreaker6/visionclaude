@@ -42,6 +42,11 @@ d = json.load(open(p)) if os.path.exists(p) else {}
 deny = d.setdefault("permissions", {}).setdefault("deny", [])
 for rule in ["Bash", "Write", "Edit", "NotebookEdit"]:
     if rule not in deny: deny.append(rule)
+# Read rules: "/path" means "inside the project", so a home path must start with "~/".
+allow = d["permissions"].setdefault("allow", [])
+allow[:] = [r for r in allow if not (r.startswith("Read(") and "channels/visionclaude" in r)]
+allow.append("Read(~/.claude/channels/visionclaude/**)")
+print("   Claude may read photos in:", allow[-1])
 os.makedirs(os.path.dirname(p), exist_ok=True)
 json.dump(d, open(p, "w"), indent=2)
 print("   blocked for Claude:", ", ".join(deny))
