@@ -5,6 +5,12 @@ import MWDATCore
 import MWDATCamera
 import MWDATSpeech
 
+/// STORMBREAKER: every glasses step goes to the console and to the Hands-free Log in Settings.
+@MainActor func rbLog(_ message: String) {
+    print("[RayBan] \(message)")
+    DiagLog.shared.add("Glasses: \(message)")
+}
+
 // Ported to Meta Wearables Device Access Toolkit 1.2 (DeviceSession + Camera).
 // Public surface is unchanged, so the rest of VisionClaude needs no edits.
 @MainActor
@@ -93,7 +99,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             registrationState = "unregistered"
             isRegistered = false
         }
-        print("[RayBan] Registration: \(registrationState)")
+        rbLog("Registration: \(registrationState)")
     }
 
     /// force: register again even if already registered, so Meta AI picks up the app's
@@ -101,11 +107,11 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     func register(force: Bool = false) async {
         guard force || !isRegistered else { return }
         do {
-            print("[RayBan] Starting registration with Meta AI...")
+            rbLog("Starting registration with Meta AI...")
             connectionStatus = .connecting
             try await Wearables.shared.startRegistration()
         } catch {
-            print("[RayBan] Registration error: \(error)")
+            rbLog("Registration error: \(error)")
             connectionStatus = .error("Registration failed: \(error.localizedDescription)")
         }
     }
@@ -113,6 +119,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - FrameSource Implementation
 
     func start() throws {
+        rbLog("Camera requested (registered: \(isRegistered))")
         cameraWanted = true
         if deviceSelector != nil {
             // A session is already up (for example for glasses speech): add the camera to it.
@@ -173,7 +180,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
                 } else if let d = wearables.deviceForIdentifier(ids[0]) {
                     self.glassesName = "Seen \(d.nameOrId()): link \(String(describing: d.linkState)), \(String(describing: d.compatibility()))"
                 }
-                print("[RayBan] Devices: \(ids) -> \(self.glassesName)")
+                rbLog("Devices: \(ids) -> \(self.glassesName)")
             }
         }
 
@@ -183,7 +190,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             for await device in selector.activeDeviceStream() {
                 self.hasActiveDevice = device != nil
                 self.glassesName = device != nil ? "Ray-Ban Meta" : "Waiting for glasses..."
-                print("[RayBan] Active device: \(String(describing: device))")
+                rbLog("Active device: \(String(describing: device))")
                 if device != nil, self.deviceSession == nil {
                     self.createAndStartSession()
                 }
@@ -198,7 +205,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         do {
             session = try wearables.createSession(deviceSelector: selector)
         } catch {
-            print("[RayBan] createSession failed: \(error)")
+            rbLog("createSession failed: \(error)")
             connectionStatus = .error(error.localizedDescription)
             return
         }
@@ -210,16 +217,16 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         sessionErrorToken = session.errorPublisher.listen { [weak self] error in
             Task { @MainActor [weak self] in
-                print("[RayBan] Session error: \(error)")
+                rbLog("Session error: \(error)")
                 self?.connectionStatus = .error(error.localizedDescription)
             }
         }
 
         do {
             try session.start()
-            print("[RayBan] Device session starting...")
+            rbLog("Device session starting...")
         } catch {
-            print("[RayBan] session.start failed: \(error)")
+            rbLog("session.start failed: \(error)")
             connectionStatus = .error(error.localizedDescription)
             dropSession()
         }
@@ -240,7 +247,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func handleSessionState(_ state: DeviceSessionState) {
-        print("[RayBan] Session state: \(state)")
+        rbLog("Session state: \(state)")
         switch state {
         case .started:
             sessionStarted = true
@@ -270,14 +277,14 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         let wearables = Wearables.shared
         do {
             if try await wearables.checkPermissionStatus(.camera) != .granted {
-                print("[RayBan] Requesting camera permission (opens Meta AI)...")
+                rbLog("Requesting camera permission (opens Meta AI)...")
                 guard try await wearables.requestPermission(.camera) == .granted else {
                     connectionStatus = .error("Camera permission denied. Grant it in the Meta AI app.")
                     return
                 }
             }
         } catch {
-            print("[RayBan] Permission error: \(error)")
+            rbLog("Permission error: \(error)")
         }
 
         let config = StreamConfiguration(videoCodec: .raw, resolution: .high, frameRate: 30)
@@ -292,9 +299,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             streamStateToken = stream.statePublisher.listen { [weak self] state in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    print("[RayBan] Stream state: \(state)")
+                    rbLog("Stream state: \(state)")
                     switch state {
                     case .streaming:
+                        if !self.isRunning { rbLog("Camera streaming") }
                         self.isRunning = true
                         self.connectionStatus = .connected
                     case .stopped:
@@ -324,7 +332,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
             streamErrorToken = stream.errorPublisher.listen { [weak self] error in
                 Task { @MainActor [weak self] in
-                    print("[RayBan] Stream error: \(error)")
+                    rbLog("Stream error: \(error)")
                     self?.connectionStatus = .error(error.localizedDescription)
                 }
             }

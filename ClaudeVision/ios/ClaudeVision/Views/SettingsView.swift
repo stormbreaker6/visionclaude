@@ -426,8 +426,8 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 14) {
                     settingIcon("waveform.badge.mic", color: .orange)
-                    Text("Hey Meta launch")
-                    Spacer()
+                    Toggle("Hey Meta launch", isOn: $voiceLaunch.isEnabled)
+                        .tint(accentColor)
                 }
                 Text(voiceLaunch.status)
                     .font(.caption)

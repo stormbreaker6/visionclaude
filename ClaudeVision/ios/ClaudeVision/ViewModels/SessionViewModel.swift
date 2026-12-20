@@ -76,6 +76,8 @@ class SessionViewModel: ObservableObject {
         setupBindings()
         setupBridgeCallbacks()
         setupCodeDetection()
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        DiagLog.shared.add("App started (build \(build), source: \(activeFrameSource.rawValue))")
         rayBanManager.startMonitoringRegistration()
         AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
         // STORMBREAKER: "Hey Meta, open the Stormbreaker app" starts one question, hands-free.
@@ -310,6 +312,7 @@ class SessionViewModel: ObservableObject {
             cameraManager.latestImage = nil
             rayBanManager.latestImage = nil
         }
+        DiagLog.shared.add(frame != nil ? "Photo taken (\(activeFrameSource.rawValue))" : "No photo within \(Int(timeout)) s (\(activeFrameSource.rawValue))")
         if frame == nil && activeFrameSource == .rayBan {
             errorMessage = "Couldn't get a photo from the glasses (\(rayBanManager.glassesName)). Sent your question without it."
         }
