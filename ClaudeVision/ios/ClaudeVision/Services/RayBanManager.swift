@@ -80,8 +80,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         print("[RayBan] Registration: \(registrationState)")
     }
 
-    func register() async {
-        guard !isRegistered else { return }
+    /// force: register again even if already registered, so Meta AI picks up the app's
+    /// current name (SDK 1.2 allows re-registering a registered app).
+    func register(force: Bool = false) async {
+        guard force || !isRegistered else { return }
         do {
             print("[RayBan] Starting registration with Meta AI...")
             connectionStatus = .connecting

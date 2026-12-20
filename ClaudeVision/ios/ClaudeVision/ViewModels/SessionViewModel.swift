@@ -34,8 +34,13 @@ class SessionViewModel: ObservableObject {
     }
 
     // Frame sources
-    @Published var activeFrameSource: FrameSourceType = .iPhone {
-        didSet { switchFrameSource() }
+    // STORMBREAKER: remembered between launches, so you don't pick it every time.
+    @Published var activeFrameSource: FrameSourceType =
+        FrameSourceType(rawValue: UserDefaults.standard.string(forKey: "activeFrameSource") ?? "") ?? .iPhone {
+        didSet {
+            UserDefaults.standard.set(activeFrameSource.rawValue, forKey: "activeFrameSource")
+            if oldValue != activeFrameSource { switchFrameSource() }
+        }
     }
     @Published var frameSourceStatus: FrameSourceStatus = .disconnected
     @Published var rayBanFrame: UIImage?
@@ -56,6 +61,7 @@ class SessionViewModel: ObservableObject {
     let speechManager = SpeechManager()
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
+    let voiceLaunch = VoiceLaunchListener()
     private var cancellables = Set<AnyCancellable>()
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
@@ -65,6 +71,12 @@ class SessionViewModel: ObservableObject {
         setupBridgeCallbacks()
         setupCodeDetection()
         rayBanManager.startMonitoringRegistration()
+        AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
+        // STORMBREAKER: "Hey Meta, open the Stormbreaker app" starts one question, hands-free.
+        voiceLaunch.onLaunch = { [weak self] in
+            Task { @MainActor in await self?.handleVoiceLaunch() }
+        }
+        voiceLaunch.start()
         speechManager.configureElevenLabs(
             apiKey: config.elevenLabsAPIKey,
             voiceId: config.elevenLabsVoiceId
@@ -245,6 +257,10 @@ class SessionViewModel: ObservableObject {
         await rayBanManager.register()
     }
 
+    func reregisterGlasses() async {
+        await rayBanManager.register(force: true)
+    }
+
     // MARK: - Frame Source
 
     /// STORMBREAKER: only QR Scanner mode keeps the camera running continuously.
@@ -326,6 +342,27 @@ class SessionViewModel: ObservableObject {
             frameSourceStatus = .error(error.localizedDescription)
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Hey Meta launch
+
+    /// Meta AI opened the app by voice: use the glasses, connect, and listen for one question.
+    func handleVoiceLaunch() async {
+        if activeFrameSource != .rayBan { activeFrameSource = .rayBan }
+        if !isConnected {
+            await connect()
+            for _ in 0..<50 where !isConnected {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+        guard isConnected else {
+            errorMessage = "Started by Hey Meta, but couldn't reach your VM. Check Tailscale."
+            return
+        }
+        guard !isProcessing, !speechManager.isListening else { return }
+        // Give the glasses audio route a moment after Meta AI hands over.
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        startListening()
     }
 
     // MARK: - Interrupt

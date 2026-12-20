@@ -6,9 +6,11 @@ struct SettingsView: View {
     let isConnected: Bool
     let frameSourceStatus: FrameSourceStatus
     let rayBanManager: RayBanManager
+    @ObservedObject var voiceLaunch: VoiceLaunchListener
     @ObservedObject var modeManager: ModeManager
     let onConnect: () -> Void
     let onConnectGlasses: () -> Void
+    let onReregisterGlasses: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var testResult: String?
     @State private var isTesting = false
@@ -409,6 +411,49 @@ struct SettingsView: View {
                     HStack(spacing: 14) {
                         settingIcon("link.circle.fill", color: accentColor)
                         Text("Connect Glasses via Meta AI")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            // STORMBREAKER: "Hey Meta, open the Stormbreaker app" diagnostics
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 14) {
+                    settingIcon("waveform.badge.mic", color: .orange)
+                    Text("Hey Meta launch")
+                    Spacer()
+                }
+                Text(voiceLaunch.status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let last = voiceLaunch.lastLaunch {
+                    Text("Last started by Hey Meta: \(last.formatted(date: .omitted, time: .standard))")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else {
+                    Text("Meta hasn't started the app by voice yet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("App ID: \(Bundle.main.bundleIdentifier ?? "unknown")")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+
+            if rayBanManager.isRegistered {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onReregisterGlasses()
+                } label: {
+                    HStack(spacing: 14) {
+                        settingIcon("arrow.triangle.2.circlepath", color: accentColor)
+                        Text("Register Again with Meta AI")
                             .foregroundStyle(.primary)
                         Spacer()
                         Image(systemName: "arrow.up.right.square")

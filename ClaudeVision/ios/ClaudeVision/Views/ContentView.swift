@@ -124,9 +124,11 @@ struct ContentView: View {
                 isConnected: viewModel.isConnected,
                 frameSourceStatus: viewModel.frameSourceStatus,
                 rayBanManager: viewModel.rayBanManager,
+                voiceLaunch: viewModel.voiceLaunch,
                 modeManager: viewModel.modeManager,
                 onConnect: { Task { await viewModel.connect() } },
-                onConnectGlasses: { Task { await viewModel.connectGlasses() } }
+                onConnectGlasses: { Task { await viewModel.connectGlasses() } },
+                onReregisterGlasses: { Task { await viewModel.reregisterGlasses() } }
             )
         }
         .onTapGesture {
