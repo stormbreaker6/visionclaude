@@ -13,6 +13,18 @@ on:
         type: choice
         options: ["1.2.0", "1.1.1"]
         default: "1.2.0"
+      meta_app_id:
+        description: "Optional. Wearables Developer Center App ID. Leave empty for Developer Mode."
+        type: string
+        default: ""
+      client_token:
+        description: "Optional. Wearables Developer Center client token (goes with the App ID)."
+        type: string
+        default: ""
+      team_id:
+        description: "Optional. Apple Team ID (the 10 characters at the end of the App ID shown in the app's Settings)."
+        type: string
+        default: ""
 
 permissions:
   contents: write   # lets the run publish the ipa as a GitHub Release
@@ -33,6 +45,25 @@ jobs:
           sed -i '' 's/exactVersion: "[0-9.]*"/exactVersion: "${{ inputs.dat_sdk }}"/' project.yml
           grep -n exactVersion project.yml
           xcodebuild -version
+
+      - name: Set Meta registration IDs (only if given)
+        env:
+          META_APP_ID: ${{ inputs.meta_app_id }}
+          CLIENT_TOKEN: ${{ inputs.client_token }}
+          TEAM_ID: ${{ inputs.team_id }}
+        run: |
+          PLIST=ClaudeVision/Info.plist
+          if [ -n "$META_APP_ID" ]; then
+            [[ "$META_APP_ID" =~ ^[0-9]+$ ]] || { echo "::error::App ID must be digits"; exit 1; }
+            [[ "$CLIENT_TOKEN" =~ ^[A-Za-z0-9|_-]+$ ]] || { echo "::error::Client token looks wrong"; exit 1; }
+            [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::Team ID must be 10 letters/digits"; exit 1; }
+            /usr/libexec/PlistBuddy -c "Set :MWDAT:MetaAppID $META_APP_ID" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Set :MWDAT:ClientToken $CLIENT_TOKEN" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Set :MWDAT:TeamID $TEAM_ID" "$PLIST"
+            echo "Using registered Meta app $META_APP_ID"
+          else
+            echo "Developer Mode build (no Meta App ID)"
+          fi
 
       - name: Generate the Xcode project
         run: |

@@ -10,7 +10,7 @@ extension Color {
 // MARK: - ContentView
 
 struct ContentView: View {
-    @StateObject private var viewModel = SessionViewModel()
+    @ObservedObject private var viewModel = SessionViewModel.shared
     @State private var showSettings = false
     @State private var textInput = ""
     @State private var hasRequestedPermissions = false
@@ -128,7 +128,8 @@ struct ContentView: View {
                 modeManager: viewModel.modeManager,
                 onConnect: { Task { await viewModel.connect() } },
                 onConnectGlasses: { Task { await viewModel.connectGlasses() } },
-                onReregisterGlasses: { Task { await viewModel.reregisterGlasses() } }
+                onReregisterGlasses: { Task { await viewModel.reregisterGlasses() } },
+                onAllowGlassesMic: { Task { await viewModel.allowGlassesMicrophone() } }
             )
         }
         .onTapGesture {

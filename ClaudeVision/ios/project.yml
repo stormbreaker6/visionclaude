@@ -21,6 +21,8 @@ targets:
         product: MWDATCore
       - package: meta-wearables-dat-ios
         product: MWDATCamera
+      - package: meta-wearables-dat-ios
+        product: MWDATSpeech
     settings:
       base:
         INFOPLIST_FILE: ClaudeVision/Info.plist

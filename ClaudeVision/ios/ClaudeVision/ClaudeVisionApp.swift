@@ -10,6 +10,9 @@ struct ClaudeVisionApp: App {
         } catch {
             print("[App] DAT SDK configuration failed: \(error)")
         }
+        // STORMBREAKER: create the app's brain at launch, so "Hey Meta, open the Stormbreaker
+        // app" is heard even when iOS starts the app in the background with no screen.
+        MainActor.assumeIsolated { _ = SessionViewModel.shared }
     }
 
     var body: some Scene {

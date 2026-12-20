@@ -3,6 +3,7 @@ import Combine
 import UIKit
 import MWDATCore
 import MWDATCamera
+import MWDATSpeech
 
 // Ported to Meta Wearables Device Access Toolkit 1.2 (DeviceSession + Camera).
 // Public surface is unchanged, so the rest of VisionClaude needs no edits.
@@ -38,6 +39,21 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var deviceMonitorTask: Task<Void, Never>?
     private var deviceListTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
+
+    // STORMBREAKER: glasses speech recognition (runs on the glasses, works with the screen off)
+    private var cameraWanted = true
+    private var speechWanted = false
+    private var sessionStarted = false
+    private var speech: MWDATSpeech.Speech?
+    private var speechTranscriptToken: (any AnyListenerToken)?
+    private var speechStateToken: (any AnyListenerToken)?
+    private var speechErrorToken: (any AnyListenerToken)?
+    /// (text, isFinal) from the glasses' own speech recognition.
+    var onTranscription: ((String, Bool) -> Void)?
+    /// Glasses speech couldn't start; the reason is passed along.
+    var onSpeechFailed: ((String) -> Void)?
+    /// True while the glasses are (or are about to be) listening.
+    var isSpeechActive: Bool { speechWanted }
 
     private var frameInterval: TimeInterval = 1.0
     private var jpegQuality: CGFloat = 0.5
@@ -97,8 +113,43 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - FrameSource Implementation
 
     func start() throws {
-        guard !isRunning, deviceSelector == nil else { return }
+        cameraWanted = true
+        if deviceSelector != nil {
+            // A session is already up (for example for glasses speech): add the camera to it.
+            if sessionStarted, camera == nil { Task { await self.attachCamera() } }
+            return
+        }
+        try beginSession()
+    }
 
+    /// Start a glasses session for speech recognition only (no camera).
+    func startForSpeech() throws {
+        speechWanted = true
+        if deviceSelector != nil {
+            if sessionStarted, speech == nil { attachSpeech() }
+            return
+        }
+        cameraWanted = false
+        try beginSession()
+    }
+
+    func stopSpeech() {
+        speechWanted = false
+        speech?.stop()
+    }
+
+    /// Ask Meta AI for the glasses microphone (opens the Meta AI app). Do this with the screen on.
+    func requestMicrophonePermission() async -> Bool {
+        do {
+            if try await Wearables.shared.checkPermissionStatus(.microphone) == .granted { return true }
+            return try await Wearables.shared.requestPermission(.microphone) == .granted
+        } catch {
+            DiagLog.shared.add("Glasses mic permission error: \(error)")
+            return false
+        }
+    }
+
+    private func beginSession() throws {
         applyRegistration(Wearables.shared.registrationState)
         guard isRegistered else {
             connectionStatus = .error("Tap 'Connect Glasses' in Settings to register with Meta AI first")
@@ -177,6 +228,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Forget the current session but keep watching for the glasses, so the next
     /// time they become available a fresh session starts by itself.
     private func dropSession() {
+        clearSpeech()
         sessionStateToken = nil
         sessionErrorToken = nil
         streamStateToken = nil
@@ -191,9 +243,13 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         print("[RayBan] Session state: \(state)")
         switch state {
         case .started:
-            if camera == nil { Task { await self.attachCamera() } }
+            sessionStarted = true
+            DiagLog.shared.add("Glasses session started")
+            if cameraWanted, camera == nil { Task { await self.attachCamera() } }
+            if speechWanted, speech == nil { attachSpeech() }
         case .stopped:
             // Glasses folded, disconnected or session ended: start again when they come back.
+            sessionStarted = false
             dropSession()
             if case .error = connectionStatus {} else { connectionStatus = .connecting }
             if hasActiveDevice {
@@ -280,6 +336,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func teardown() {
+        clearSpeech()
+        speechWanted = false
+        cameraWanted = true
+        sessionStarted = false
         sessionStateToken = nil
         sessionErrorToken = nil
         streamStateToken = nil
@@ -301,10 +361,82 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     func stop() {
+        speech?.stop()
         camera?.stop()
         deviceSession?.stop()
         teardown()
         connectionStatus = .disconnected
+    }
+
+    // MARK: - Glasses speech
+
+    private func clearSpeech() {
+        speechTranscriptToken = nil
+        speechStateToken = nil
+        speechErrorToken = nil
+        speech = nil
+    }
+
+    /// Attach the glasses' own speech recognizer to the running session and start it.
+    /// The glasses may not be ready the instant the session starts, so it retries twice.
+    private func attachSpeech(attempt: Int = 1) {
+        guard let session = deviceSession, speech == nil, speechWanted else { return }
+        Task { @MainActor in
+            do {
+                if try await Wearables.shared.checkPermissionStatus(.microphone) != .granted {
+                    let msg = "Glasses microphone not allowed yet. In Stormbreaker Settings, tap Allow Glasses Microphone."
+                    DiagLog.shared.add(msg)
+                    self.onSpeechFailed?(msg)
+                    return
+                }
+            } catch {
+                DiagLog.shared.add("Glasses mic permission check failed: \(error)")
+            }
+            do {
+                guard let newSpeech = try session.addSpeech() else {
+                    let msg = "These glasses report no on-device speech recognition."
+                    DiagLog.shared.add(msg)
+                    self.onSpeechFailed?(msg)
+                    return
+                }
+                self.speech = newSpeech
+                self.speechTranscriptToken = newSpeech.transcriptionPublisher.listen { [weak self] result in
+                    let text = result.text
+                    let isFinal = result.isFinal
+                    Task { @MainActor [weak self] in self?.onTranscription?(text, isFinal) }
+                }
+                self.speechStateToken = newSpeech.statePublisher.listen { state in
+                    let desc = String(describing: state)
+                    Task { @MainActor in DiagLog.shared.add("Glasses speech: \(desc)") }
+                }
+                self.speechErrorToken = newSpeech.errorPublisher.listen { [weak self] error in
+                    let desc = String(describing: error)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        DiagLog.shared.add("Glasses speech error: \(desc)")
+                        self.retryOrFailSpeech(attempt: attempt, reason: desc)
+                    }
+                }
+                newSpeech.start()
+                DiagLog.shared.add("Glasses speech starting (try \(attempt))")
+            } catch {
+                DiagLog.shared.add("Glasses speech would not attach: \(error)")
+                self.retryOrFailSpeech(attempt: attempt, reason: String(describing: error))
+            }
+        }
+    }
+
+    private func retryOrFailSpeech(attempt: Int, reason: String) {
+        guard speechWanted else { return }
+        clearSpeech()
+        try? deviceSession?.removeSpeech()
+        if attempt < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.attachSpeech(attempt: attempt + 1)
+            }
+        } else {
+            onSpeechFailed?(reason)
+        }
     }
 
     func consumeFrame() -> Data? {

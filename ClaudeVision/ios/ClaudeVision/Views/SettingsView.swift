@@ -11,6 +11,8 @@ struct SettingsView: View {
     let onConnect: () -> Void
     let onConnectGlasses: () -> Void
     let onReregisterGlasses: () -> Void
+    let onAllowGlassesMic: () -> Void
+    @ObservedObject private var diag = DiagLog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var testResult: String?
     @State private var isTesting = false
@@ -460,6 +462,51 @@ struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundStyle(.tertiary)
                     }
+                }
+            }
+
+            if rayBanManager.isRegistered {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onAllowGlassesMic()
+                } label: {
+                    HStack(spacing: 14) {
+                        settingIcon("mic.circle.fill", color: .green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Allow Glasses Microphone")
+                                .foregroundStyle(.primary)
+                            Text("Needed for Hey Meta with the phone locked")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            // Diagnostics: what the hands-free flow did, step by step
+            DisclosureGroup {
+                if diag.lines.isEmpty {
+                    Text("Nothing yet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(diag.text)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Button("Copy log") { UIPasteboard.general.string = diag.text }
+                        .font(.caption)
+                    Button("Clear log", role: .destructive) { diag.clear() }
+                        .font(.caption)
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    settingIcon("list.bullet.rectangle", color: .gray)
+                    Text("Hands-free Log")
                 }
             }
 

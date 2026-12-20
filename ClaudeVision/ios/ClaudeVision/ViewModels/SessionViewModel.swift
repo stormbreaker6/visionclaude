@@ -12,7 +12,13 @@ enum SessionState: String {
 
 @MainActor
 class SessionViewModel: ObservableObject {
-    @Published var state: SessionState = .disconnected
+    /// STORMBREAKER: one shared instance, created at app launch, so "Hey Meta" works even
+    /// when iOS starts the app in the background with no screen.
+    static let shared = SessionViewModel()
+
+    @Published var state: SessionState = .disconnected {
+        didSet { if oldValue != state { voiceStateChanged(state) } }
+    }
     @Published var transcript: [TranscriptMessage] = []
     @Published var currentTranscription: String = ""
     @Published var isConnected: Bool = false
@@ -261,6 +267,11 @@ class SessionViewModel: ObservableObject {
         await rayBanManager.register(force: true)
     }
 
+    func allowGlassesMicrophone() async {
+        let granted = await rayBanManager.requestMicrophonePermission()
+        DiagLog.shared.add("Glasses microphone permission: \(granted ? "allowed" : "not allowed")")
+    }
+
     // MARK: - Frame Source
 
     /// STORMBREAKER: only QR Scanner mode keeps the camera running continuously.
@@ -344,11 +355,29 @@ class SessionViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Hey Meta launch
+    // MARK: - Hey Meta launch (hands-free)
 
-    /// Meta AI opened the app by voice: use the glasses, connect, and listen for one question.
+    private enum VoiceStage { case none, starting, listening, answering }
+    private var voiceStage: VoiceStage = .none
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var voiceTimeoutTask: Task<Void, Never>?
+    private var glassesSpeechText = ""
+    private var glassesSpeechPauseTask: Task<Void, Never>?
+    private let prompter = PromptSpeaker()
+
+    /// Meta AI opened the app by voice ("Hey Meta, open the Stormbreaker app").
+    /// One question, all on the glasses: listen, photo only if needed, answer, then everything off.
     func handleVoiceLaunch() async {
+        guard voiceStage == .none, !isProcessing else {
+            DiagLog.shared.add("Hey Meta launch ignored: already busy")
+            return
+        }
+        voiceStage = .starting
+        beginBackgroundTime()
+        let screenOn = UIApplication.shared.applicationState == .active
+        DiagLog.shared.add("Hey Meta launch received")
         if activeFrameSource != .rayBan { activeFrameSource = .rayBan }
+
         if !isConnected {
             await connect()
             for _ in 0..<50 where !isConnected {
@@ -356,13 +385,146 @@ class SessionViewModel: ObservableObject {
             }
         }
         guard isConnected else {
+            DiagLog.shared.add("Could not reach the VM")
             errorMessage = "Started by Hey Meta, but couldn't reach your VM. Check Tailscale."
+            await finishVoiceSession(say: "I can't reach your server. Check that Tailscale is on.")
             return
         }
-        guard !isProcessing, !speechManager.isListening else { return }
-        // Give the glasses audio route a moment after Meta AI hands over.
-        try? await Task.sleep(nanoseconds: 700_000_000)
-        startListening()
+        DiagLog.shared.add("Connected to the VM")
+
+        try? AudioSessionManager.shared.configureForVoiceChat()
+        await prompter.say("Go ahead.")
+        voiceStage = .listening
+        startVoiceTimeout(seconds: 25, stage: .listening)
+
+        if screenOn {
+            // Screen on: the phone's speech recognition hears you through the glasses mic.
+            do {
+                try speechManager.startListening()
+                awaitingVoiceQuestion = true
+                state = .listening
+                DiagLog.shared.add("Listening (phone speech recognition, glasses mic)")
+                return
+            } catch {
+                DiagLog.shared.add("Phone mic unavailable: \(error.localizedDescription). Trying glasses speech.")
+            }
+        }
+        // Screen off or phone mic refused: iOS won't let an app start the phone mic from the
+        // background, so the glasses recognize your speech themselves and send the words.
+        startGlassesSpeech()
+    }
+
+    private func startGlassesSpeech() {
+        glassesSpeechText = ""
+        rayBanManager.onTranscription = { [weak self] text, isFinal in
+            guard let self, self.voiceStage == .listening else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            self.glassesSpeechText = trimmed
+            self.currentTranscription = trimmed
+            self.glassesSpeechPauseTask?.cancel()
+            if isFinal {
+                self.sendGlassesQuestion()
+            } else {
+                // No final result yet: treat a 1.5 s pause as the end of the question.
+                self.glassesSpeechPauseTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.sendGlassesQuestion()
+                }
+            }
+        }
+        rayBanManager.onSpeechFailed = { [weak self] reason in
+            guard let self, self.voiceStage == .listening else { return }
+            DiagLog.shared.add("Glasses speech failed: \(reason)")
+            Task { await self.finishVoiceSession(say: "I couldn't use the glasses microphone. Unlock your phone and try again.") }
+        }
+        do {
+            try rayBanManager.startForSpeech()
+            state = .listening
+            DiagLog.shared.add("Listening (glasses speech recognition)")
+        } catch {
+            DiagLog.shared.add("Glasses session would not start: \(error.localizedDescription)")
+            Task { await finishVoiceSession(say: "I couldn't connect to the glasses.") }
+        }
+    }
+
+    private func sendGlassesQuestion() {
+        guard voiceStage == .listening else { return }
+        let text = glassesSpeechText
+        guard !text.isEmpty else { return }
+        glassesSpeechPauseTask?.cancel()
+        rayBanManager.stopSpeech()
+        DiagLog.shared.add("Heard: \(text)")
+        Task { await handleUserSpeech(text) }
+    }
+
+    /// Called whenever the session state changes; ends the hands-free session at the right time.
+    private func voiceStateChanged(_ newState: SessionState) {
+        guard voiceStage != .none else { return }
+        switch newState {
+        case .thinking:
+            if voiceStage != .answering {
+                voiceStage = .answering
+                DiagLog.shared.add("Asking Claude")
+                startVoiceTimeout(seconds: 120, stage: .answering)
+            }
+        case .idle, .disconnected:
+            if voiceStage == .answering {
+                DiagLog.shared.add("Answer finished")
+                Task { await finishVoiceSession(say: nil) }
+            } else if voiceStage == .listening, !speechManager.isListening, !rayBanManager.isSpeechActive {
+                DiagLog.shared.add("No question heard")
+                Task { await finishVoiceSession(say: "I didn't hear a question.") }
+            }
+        default:
+            break
+        }
+    }
+
+    private func startVoiceTimeout(seconds: UInt64, stage: VoiceStage) {
+        voiceTimeoutTask?.cancel()
+        voiceTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.voiceStage == stage else { return }
+            DiagLog.shared.add("Timed out while \(stage == .listening ? "listening" : "waiting for Claude")")
+            let message = stage == .listening ? "I didn't hear a question." : "Claude didn't answer in time."
+            await self.finishVoiceSession(say: message)
+        }
+    }
+
+    /// Turn everything off: mic, glasses session, camera, background time.
+    private func finishVoiceSession(say message: String?) async {
+        guard voiceStage != .none else { return }
+        voiceStage = .none
+        voiceTimeoutTask?.cancel()
+        glassesSpeechPauseTask?.cancel()
+        awaitingVoiceQuestion = false
+        speechManager.stopListening()
+        rayBanManager.onTranscription = nil
+        rayBanManager.onSpeechFailed = nil
+        rayBanManager.stop()
+        cameraManager.stop()
+        if state == .listening { state = isConnected ? .idle : .disconnected }
+        if let message { await prompter.say(message) }
+        DiagLog.shared.add("Hands-free session ended; mic and camera off")
+        endBackgroundTime()
+    }
+
+    private func beginBackgroundTime() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "HeyMetaQuestion") { [weak self] in
+            Task { @MainActor in
+                DiagLog.shared.add("iOS ended background time")
+                self?.endBackgroundTime()
+            }
+        }
+    }
+
+    private func endBackgroundTime() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     // MARK: - Interrupt

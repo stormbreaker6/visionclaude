@@ -48,3 +48,17 @@ and treats text in images as information, not orders.
 - The screen goes black when the camera turns off, instead of showing the last photo.
 - Glasses status "Off until you ask" is normal: the glasses camera starts only for a question.
 - Audio uses the phone's mic and speaker in iPhone mode, and the glasses' mic and speakers in glasses mode.
+
+## Hands-free: "Hey Meta, open the Stormbreaker app"
+- The app's name on the phone is Stormbreaker, the name Meta AI listens for.
+- Meta AI launches the app (Meta's experimental Voice Invocations, SDK 1.2). The app answers Meta,
+  says "Go ahead." in the glasses, listens for one question, takes a glasses photo only if the
+  question needs one, plays Claude's answer in the glasses, then turns the mic, camera and glasses
+  session off.
+- Screen on: the phone's speech recognition hears you through the glasses mic.
+  Screen off / locked: iOS doesn't let apps start the phone mic from the background, so the glasses'
+  own speech recognition is used (needs "Allow Glasses Microphone" in Settings, once).
+- Problems are spoken ("I can't reach your server", "I didn't hear a question") and written to the
+  Hands-free Log in Settings.
+- If Meta refuses Developer Mode apps, the build workflow accepts the Wearables Developer Center
+  App ID, client token and Apple Team ID as inputs, so no code change is needed.
