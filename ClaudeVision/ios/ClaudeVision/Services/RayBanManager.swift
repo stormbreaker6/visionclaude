@@ -42,6 +42,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var frameInterval: TimeInterval = 1.0
     private var jpegQuality: CGFloat = 0.5
     private var lastCaptureTime: Date = .distantPast
+    /// STORMBREAKER: bumped every time the camera stops. Frames and stream updates already
+    /// on their way from the glasses carry the old number and are dropped, so a late frame
+    /// can't put a picture back on screen after the camera is off.
+    private(set) var streamGeneration = 0
 
     // MARK: - Configuration
 
@@ -150,15 +154,21 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             return
         }
         deviceSession = session
+        let generation = streamGeneration
 
-        // Subscribe before start() so no transition is missed.
+        // Subscribe before start() so no transition is missed. Updates that arrive after
+        // the glasses were turned off (older generation) are ignored.
         sessionStateToken = session.statePublisher.listen { [weak self] state in
-            Task { @MainActor [weak self] in self?.handleSessionState(state) }
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.streamGeneration else { return }
+                self.handleSessionState(state)
+            }
         }
         sessionErrorToken = session.errorPublisher.listen { [weak self] error in
             Task { @MainActor [weak self] in
                 print("[RayBan] Session error: \(error)")
-                self?.connectionStatus = .error(error.localizedDescription)
+                guard let self, generation == self.streamGeneration else { return }
+                self.connectionStatus = .error(error.localizedDescription)
             }
         }
 
@@ -175,6 +185,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Forget the current session but keep watching for the glasses, so the next
     /// time they become available a fresh session starts by itself.
     private func dropSession() {
+        streamGeneration += 1
         sessionStateToken = nil
         sessionErrorToken = nil
         streamStateToken = nil
@@ -209,6 +220,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func attachCamera() async {
         guard let session = deviceSession, camera == nil else { return }
+        let generation = streamGeneration
         let wearables = Wearables.shared
         do {
             if try await wearables.checkPermissionStatus(.camera) != .granted {
@@ -222,6 +234,9 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             print("[RayBan] Permission error: \(error)")
         }
 
+        // The camera may have been turned off while waiting for permission.
+        guard generation == streamGeneration, deviceSession != nil, camera == nil else { return }
+
         let config = StreamConfiguration(videoCodec: .raw, resolution: .high, frameRate: 30)
         do {
             guard let newCamera = try session.addCamera(config: config) else {
@@ -233,7 +248,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
             streamStateToken = stream.statePublisher.listen { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, generation == self.streamGeneration else { return }
                     print("[RayBan] Stream state: \(state)")
                     switch state {
                     case .streaming:
@@ -251,23 +266,15 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             frameToken = stream.videoFramePublisher.listen { [weak self] (videoFrame: VideoFrame) in
                 guard let uiImage = videoFrame.makeUIImage() else { return }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.latestImage = uiImage
-                    self.frameCount += 1
-                    let now = Date()
-                    if now.timeIntervalSince(self.lastCaptureTime) >= self.frameInterval {
-                        self.lastCaptureTime = now
-                        if let jpeg = uiImage.jpegData(compressionQuality: self.jpegQuality) {
-                            self.latestFrame = jpeg
-                        }
-                    }
+                    self?.deliverFrame(uiImage, generation: generation)
                 }
             }
 
             streamErrorToken = stream.errorPublisher.listen { [weak self] error in
                 Task { @MainActor [weak self] in
                     print("[RayBan] Stream error: \(error)")
-                    self?.connectionStatus = .error(error.localizedDescription)
+                    guard let self, generation == self.streamGeneration else { return }
+                    self.connectionStatus = .error(error.localizedDescription)
                 }
             }
 
@@ -278,6 +285,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func teardown() {
+        streamGeneration += 1
         sessionStateToken = nil
         sessionErrorToken = nil
         streamStateToken = nil
@@ -303,6 +311,20 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         deviceSession?.stop()
         teardown()
         connectionStatus = .disconnected
+    }
+
+    /// A frame from the glasses. Dropped if the camera was turned off after it was sent.
+    func deliverFrame(_ uiImage: UIImage, generation: Int) {
+        guard generation == streamGeneration else { return }
+        latestImage = uiImage
+        frameCount += 1
+        let now = Date()
+        if now.timeIntervalSince(lastCaptureTime) >= frameInterval {
+            lastCaptureTime = now
+            if let jpeg = uiImage.jpegData(compressionQuality: jpegQuality) {
+                latestFrame = jpeg
+            }
+        }
     }
 
     func consumeFrame() -> Data? {

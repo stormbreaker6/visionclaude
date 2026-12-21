@@ -81,6 +81,14 @@ struct ContentView: View {
                         ))
                 }
 
+                // -- Which mic is listening --
+                if let micLabel = viewModel.micLabel {
+                    micLabelBanner(micLabel)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .transition(.opacity)
+                }
+
                 // -- Live Transcription --
                 if !viewModel.currentTranscription.isEmpty {
                     liveTranscriptionBanner
@@ -135,6 +143,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: viewModel.transcript.count)
         .animation(.easeInOut(duration: 0.2), value: viewModel.state)
         .animation(.easeInOut(duration: 0.2), value: viewModel.errorMessage != nil)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.micLabel)
         .animation(.easeInOut(duration: 0.25), value: viewModel.codeToastMessage != nil)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -167,7 +176,9 @@ struct ContentView: View {
             ZStack {
                 RayBanVideoView(rayBanManager: viewModel.rayBanManager)
 
-                if viewModel.rayBanFrame == nil {
+                // STORMBREAKER: black unless the glasses camera is on right now, so a photo
+                // never stays frozen on screen after the camera turns off.
+                if !viewModel.showsGlassesPicture {
                     Color.black
                     VStack(spacing: 16) {
                         Image(systemName: "eyeglasses")
@@ -366,6 +377,21 @@ struct ContentView: View {
     }
 
     // MARK: - Live Transcription
+
+    private func micLabelBanner(_ label: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: label.contains("glasses") ? "eyeglasses" : "iphone")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color.anthropicOrange)
+            Text(label)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .accessibilityIdentifier("micLabel")
+    }
 
     private var liveTranscriptionBanner: some View {
         HStack(spacing: 8) {

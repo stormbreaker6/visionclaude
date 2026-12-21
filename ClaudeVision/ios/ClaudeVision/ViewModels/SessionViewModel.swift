@@ -42,8 +42,19 @@ class SessionViewModel: ObservableObject {
     /// STORMBREAKER: true only while the phone camera is actually running, so the
     /// screen goes back to black (instead of a frozen last photo) when it stops.
     @Published var iPhoneCameraLive: Bool = false
+    /// STORMBREAKER: same for the glasses camera. The glasses picture is only shown while
+    /// their camera is actually on, so it can never stay frozen on screen after a photo.
+    @Published var rayBanCameraLive: Bool = false
+    /// What the screen uses: a glasses picture only while their camera is on.
+    var showsGlassesPicture: Bool { rayBanFrame != nil && rayBanCameraLive }
+    /// Shown while you ask: "Getting glasses mic ready…", then "Listening: glasses mic"
+    /// or "Listening: iPhone mic", so you always know which mic is in use.
+    @Published var micLabel: String?
     /// True from the moment you tap the mic until that one question is sent.
     private var awaitingVoiceQuestion = false
+    /// Each mic tap gets a number; a stop (or a newer tap) makes older ones void, even
+    /// while the glasses mic is still getting ready.
+    private var listenRequest = 0
 
     // Mode system
     @Published var modeManager = ModeManager()
@@ -78,6 +89,22 @@ class SessionViewModel: ObservableObject {
         cameraManager.$isRunning
             .receive(on: RunLoop.main)
             .assign(to: &$iPhoneCameraLive)
+
+        rayBanManager.$isRunning
+            .receive(on: RunLoop.main)
+            .assign(to: &$rayBanCameraLive)
+
+        speechManager.$isPreparingMic
+            .combineLatest(speechManager.$micSource)
+            .receive(on: RunLoop.main)
+            .map { preparing, source -> String? in
+                if preparing {
+                    return AudioSessionManager.shared.useGlassesAudio ? "Getting glasses mic ready…" : nil
+                }
+                if let source { return "Listening: \(source.rawValue)" }
+                return nil
+            }
+            .assign(to: &$micLabel)
 
         // Forward Ray-Ban connection status
         rayBanManager.$connectionStatus
@@ -148,7 +175,6 @@ class SessionViewModel: ObservableObject {
                 if status == "connected" {
                     self.state = .idle
                     self.errorMessage = nil
-                    try? AudioSessionManager.shared.configureForVoiceChat()
                     // STORMBREAKER: the camera only runs while answering a question
                     // (or all the time in QR Scanner mode, which needs it to scan).
                     if self.keepCameraOn { self.startActiveFrameSource() }
@@ -257,7 +283,7 @@ class SessionViewModel: ObservableObject {
     }
 
     /// Turn the chosen camera on, wait for one fresh photo, then turn it off again.
-    private func captureFrameOnDemand() async -> Data? {
+    func captureFrameOnDemand() async -> Data? {
         let wasRunning = activeFrameSource == .iPhone ? cameraManager.isRunning : rayBanManager.isRunning
         if !wasRunning {
             cameraManager.latestFrame = nil
@@ -293,20 +319,15 @@ class SessionViewModel: ObservableObject {
         cameraManager.stop()
         rayBanManager.stop()
         frameSourceStatus = .disconnected
-        AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
-        try? AudioSessionManager.shared.configureForVoiceChat()
-
-        if activeFrameSource == .rayBan {
-            // Reconfigure audio session for Bluetooth, then route mic
-            try? AudioSessionManager.shared.configureForVoiceChat()
-            // Retry mic routing after DAT SDK has had time to set up streaming
-            // The SDK may reset the audio route when it starts
-            for delay in [0.5, 1.5, 3.0] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    AudioSessionManager.shared.routeToBluetoothMicIfAvailable()
-                }
-            }
+        // STORMBREAKER: finish any question on the old mic first, then switch. The mic itself
+        // is set up fresh on each tap (glasses call mode only while you're asking).
+        if state == .listening || speechManager.isListening || speechManager.isPreparingMic {
+            listenRequest += 1
+            awaitingVoiceQuestion = false
+            speechManager.stopListening()
+            if state == .listening { state = isConnected ? .idle : .disconnected }
         }
+        AudioSessionManager.shared.useGlassesAudio = (activeFrameSource == .rayBan)
         if keepCameraOn { startActiveFrameSource() }
     }
 
@@ -342,7 +363,8 @@ class SessionViewModel: ObservableObject {
     // MARK: - Voice
 
     func toggleListening() {
-        if speechManager.isListening {
+        if state == .listening || speechManager.isListening || speechManager.isPreparingMic {
+            listenRequest += 1
             awaitingVoiceQuestion = false
             speechManager.stopListening()
             state = .idle
@@ -355,13 +377,28 @@ class SessionViewModel: ObservableObject {
         if speechManager.isSpeaking {
             speechManager.stopSpeaking()
         }
-        do {
-            try speechManager.startListening()
-            awaitingVoiceQuestion = true
-            state = .listening
-            errorMessage = nil
-        } catch {
-            errorMessage = "Mic: \(error.localizedDescription)"
+        listenRequest += 1
+        let request = listenRequest
+        awaitingVoiceQuestion = true
+        state = .listening
+        errorMessage = nil
+        let glassesMode = activeFrameSource == .rayBan
+        Task { @MainActor [weak self] in
+            guard let self, request == self.listenRequest else { return }
+            do {
+                let source = try await self.speechManager.startListening()
+                if glassesMode, source == .iPhone {
+                    let reason = AudioSessionManager.shared.lastFallbackReason ?? ""
+                    self.errorMessage = "Glasses mic not available, using the iPhone mic. \(reason)"
+                }
+            } catch is CancellationError {
+                // You tapped stop while the glasses mic was getting ready.
+            } catch {
+                guard request == self.listenRequest else { return }
+                self.awaitingVoiceQuestion = false
+                if self.state == .listening { self.state = self.isConnected ? .idle : .disconnected }
+                self.errorMessage = "Mic: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -391,6 +428,7 @@ class SessionViewModel: ObservableObject {
 
         NotificationCenter.default.publisher(for: .audioInterruptionBegan)
             .sink { [weak self] _ in
+                self?.listenRequest += 1
                 self?.awaitingVoiceQuestion = false
                 self?.speechManager.stopListening()
                 self?.speechManager.stopSpeaking()
