@@ -25,8 +25,12 @@ jobs:
       - name: Generate the Xcode project
         run: |
           xcodebuild -version
-          brew install xcodegen
-          xcodegen generate
+          # Prebuilt XcodeGen from its GitHub release (Homebrew builds it from source on
+          # Intel macOS 26, which can fail on a network hiccup).
+          curl -fsSL --retry 4 -o /tmp/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          /tmp/xcodegen/bin/xcodegen generate
 
       - name: Pick an iPhone simulator
         run: |
