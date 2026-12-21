@@ -36,8 +36,16 @@ jobs:
 
       - name: Generate the Xcode project
         run: |
-          brew install xcodegen ldid
-          xcodegen generate
+          # Prebuilt tools from their GitHub releases (Homebrew builds them from source on
+          # Intel macOS 26, which can fail on a network hiccup).
+          curl -fsSL --retry 4 -o /tmp/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          sudo curl -fsSL --retry 4 -o /usr/local/bin/ldid \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64
+          sudo chmod +x /usr/local/bin/ldid
+          ldid 2>&1 | head -1 || true
+          /tmp/xcodegen/bin/xcodegen generate
 
       - name: Build (unsigned)
         run: |
