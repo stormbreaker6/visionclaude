@@ -33,6 +33,24 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
+  # STORMBREAKER: simulator tests with Meta's simulated glasses (MockDeviceKit).
+  # MockDeviceKit is linked into the test bundle only, never into the app you install.
+  ClaudeVisionTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - ClaudeVisionTests
+    dependencies:
+      - target: ClaudeVision
+      - package: meta-wearables-dat-ios
+        product: MWDATMockDevice
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.claudevision.app.tests
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+
 schemes:
   ClaudeVision:
     build:
@@ -40,3 +58,7 @@ schemes:
         ClaudeVision: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - ClaudeVisionTests

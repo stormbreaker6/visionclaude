@@ -1,0 +1,63 @@
+# Runs the app's tests on GitHub's free cloud Mac, in the iPhone simulator, with Meta's
+# simulated Ray-Ban Meta glasses (MockDeviceKit). Nothing is published; no phone needed.
+# Every build for the phone must pass these first.
+
+name: Test VisionClaude in the simulator
+
+on:
+  push:
+    branches: ["phase*", "test-*"]
+    paths:
+      - "ClaudeVision/ios/**"
+      - ".github/workflows/test-ios.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ClaudeVision/ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate the Xcode project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Pick an iPhone simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime in sorted(devices, reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices[runtime]:
+                  if d["name"].startswith("iPhone"):
+                      print(d["udid"]); sys.exit(0)
+          sys.exit("no iPhone simulator found")
+          ')
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl list devices available | grep "$UDID"
+          xcrun simctl boot "$UDID" || true
+
+      - name: Run the tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project ClaudeVision.xcodeproj -scheme ClaudeVision \
+            -destination "id=$SIM_UDID" -derivedDataPath build \
+            -resultBundlePath TestResults.xcresult \
+            2>&1 | tee test.log | grep -E "error:|Test Case .*(passed|failed)|XCTAssert|Executed|TEST (SUCCEEDED|FAILED)|\*\* " || true
+          grep -q "TEST SUCCEEDED" test.log || { echo "::error::Tests failed. See the test-log artifact."; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log
+          path: |
+            ClaudeVision/ios/test.log
+          retention-days: 14
