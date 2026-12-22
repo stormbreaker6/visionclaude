@@ -386,6 +386,19 @@ struct ContentView: View {
             Text(label)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.white)
+            if label.hasPrefix("Listening") || label.hasPrefix("Follow-up") {
+                // Sound level: moves when the mic is hearing you.
+                Capsule()
+                    .fill(.white.opacity(0.2))
+                    .frame(width: 44, height: 6)
+                    .overlay(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.anthropicOrange)
+                            .frame(width: max(3, 44 * viewModel.micLevel), height: 6)
+                            .animation(.linear(duration: 0.1), value: viewModel.micLevel)
+                    }
+                    .accessibilityLabel("Sound level")
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

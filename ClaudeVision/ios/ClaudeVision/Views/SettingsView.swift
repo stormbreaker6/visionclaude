@@ -39,6 +39,20 @@ struct SettingsView: View {
                 // -- Voice & Speech --
                 voiceSection
 
+                // -- Voice log (what happened with each question) --
+                Section {
+                    NavigationLink {
+                        VoiceLogView()
+                    } label: {
+                        HStack(spacing: 14) {
+                            settingIcon("list.bullet.rectangle", color: .orange)
+                            Text("Voice log")
+                        }
+                    }
+                } footer: {
+                    Text("Shows each question step by step: which mic, whether sound arrived, what was heard, and whether the answer played. Take a screenshot if something goes wrong.")
+                }
+
                 // -- ElevenLabs --
                 elevenLabsSection
             }
@@ -902,5 +916,40 @@ struct RayBanInstructionsView: View {
             .foregroundStyle(accentColor)
         }
         .padding(.leading, 18)
+    }
+}
+
+
+// MARK: - Voice Log
+
+/// STORMBREAKER: every question, step by step, newest first.
+struct VoiceLogView: View {
+    @ObservedObject private var log = VoiceLog.shared
+
+    var body: some View {
+        List {
+            if log.entries.isEmpty {
+                Text("Nothing yet. Tap the mic and ask something, then come back here.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(log.entries.reversed()) { entry in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(VoiceLog.time(entry.time))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(entry.text)
+                        .font(.footnote)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .navigationTitle("Voice log")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Copy") { UIPasteboard.general.string = log.asText }
+                Button("Clear", role: .destructive) { log.clear() }
+            }
+        }
     }
 }

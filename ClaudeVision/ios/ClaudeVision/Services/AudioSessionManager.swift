@@ -108,12 +108,23 @@ class AudioSessionManager {
         return .iPhone
     }
 
+    /// Exactly the session Meta's CameraAccess sample uses to record the glasses mic.
+    ///
+    /// Mode .videoRecording, not .voiceChat: in voice-call mode iOS hands the glasses'
+    /// call audio to its voice-processing unit, and a normal recorder tap only ever sees
+    /// silence (what you hit: "Listening: glasses mic" but nothing heard).
+    static let glassesMicMode: AVAudioSession.Mode = .videoRecording
+    /// .allowBluetooth is the hands-free (HFP) option; iOS 26 renamed it .allowBluetoothHFP.
+    static let glassesMicOptions: AVAudioSession.CategoryOptions = [.allowBluetooth, .mixWithOthers]
+
     @MainActor
     private func switchToGlassesMic() async -> Bool {
         let session = AVAudioSession.sharedInstance()
+        // Let go of the previous answer's playback first, so the glasses' call audio is
+        // attached to this new recording setup and not left on the old playback one.
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
         do {
-            // .allowBluetooth is the hands-free (HFP) option; iOS 26 renamed it .allowBluetoothHFP.
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: Self.glassesMicMode, options: Self.glassesMicOptions)
             try session.setActive(true)
         } catch {
             print("[Audio] Couldn't set up glasses call mode: \(error)")
@@ -184,6 +195,36 @@ class AudioSessionManager {
             print("[Audio] Deactivate after listening failed: \(error)")
         }
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+    }
+
+    /// Before an answer is played (server or ElevenLabs audio).
+    ///
+    /// Glasses mode: wait until the glasses have left call mode (that takes a moment after
+    /// a question; a quick answer used to arrive first and fail to play), then set up
+    /// full-quality playback, retrying a few times. Returns a note for the voice log.
+    @MainActor
+    func prepareForPlayback() async -> String {
+        let session = AVAudioSession.sharedInstance()
+        if useGlassesAudio {
+            let start = Date()
+            while session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothHFP }),
+                  Date().timeIntervalSince(start) < 2 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        var lastError: Error?
+        for attempt in 1...3 {
+            do {
+                try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                try session.setActive(true)
+                let outputs = session.currentRoute.outputs.map(\.portName).joined(separator: ", ")
+                return "to \(outputs.isEmpty ? "?" : outputs)" + (attempt > 1 ? " (try \(attempt))" : "")
+            } catch {
+                lastError = error
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        return "sound setup failed: \(lastError?.localizedDescription ?? "unknown")"
     }
 
     /// Before the phone's own voice speaks an answer in glasses mode.

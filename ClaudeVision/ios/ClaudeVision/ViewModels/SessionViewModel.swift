@@ -50,6 +50,13 @@ class SessionViewModel: ObservableObject {
     /// Shown while you ask: "Getting glasses mic ready…", then "Listening: glasses mic"
     /// or "Listening: iPhone mic", so you always know which mic is in use.
     @Published var micLabel: String?
+    /// 0...1 sound level while listening (bar next to the mic label).
+    @Published var micLevel: Double = 0
+    /// True while listening for a follow-up right after an answer.
+    @Published private(set) var listeningIsFollowUp = false
+    /// STORMBREAKER: a conversation runs from your tap until you tap to stop or stay quiet
+    /// after an answer. While it runs, the app listens again after each answer (like Meta AI).
+    private(set) var conversationActive = false
     /// True from the moment you tap the mic until that one question is sent.
     private var awaitingVoiceQuestion = false
     /// Each mic tap gets a number; a stop (or a newer tap) makes older ones void, even
@@ -95,16 +102,28 @@ class SessionViewModel: ObservableObject {
             .assign(to: &$rayBanCameraLive)
 
         speechManager.$isPreparingMic
-            .combineLatest(speechManager.$micSource)
+            .combineLatest(speechManager.$micSource, $listeningIsFollowUp)
             .receive(on: RunLoop.main)
-            .map { preparing, source -> String? in
+            .map { preparing, source, followUp -> String? in
                 if preparing {
                     return AudioSessionManager.shared.useGlassesAudio ? "Getting glasses mic ready…" : nil
                 }
-                if let source { return "Listening: \(source.rawValue)" }
+                if let source {
+                    return followUp ? "Follow-up? Listening: \(source.rawValue)" : "Listening: \(source.rawValue)"
+                }
                 return nil
             }
             .assign(to: &$micLabel)
+
+        speechManager.$inputLevel
+            .receive(on: RunLoop.main)
+            .assign(to: &$micLevel)
+
+        speechManager.$micNote
+            .compactMap { $0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in self?.errorMessage = note }
+            .store(in: &cancellables)
 
         // Forward Ray-Ban connection status
         rayBanManager.$connectionStatus
@@ -149,15 +168,15 @@ class SessionViewModel: ObservableObject {
 
                 self.transcript.append(TranscriptMessage(role: .assistant, text: text))
                 self.isProcessing = false
+                VoiceLog.shared.add("Answer received (\(text.count) chars, voice from \(audioUrl != nil ? "server" : "phone"))")
 
                 if let audioUrl, let url = URL(string: audioUrl) {
                     // Play TTS audio from channel server
                     self.state = .speaking
                     self.speechManager.playRemoteAudio(url: url) { [weak self] in
                         Task { @MainActor in
-                            // STORMBREAKER: mic stays off until you ask again
                             guard let self, self.state == .speaking else { return }
-                            self.state = self.isConnected ? .idle : .disconnected
+                            self.answerFinished()
                         }
                     }
                 } else {
@@ -184,6 +203,7 @@ class SessionViewModel: ObservableObject {
 
         bridge.onDisconnect = { [weak self] in
             Task { @MainActor in
+                self?.conversationActive = false
                 self?.state = .disconnected
             }
         }
@@ -365,6 +385,8 @@ class SessionViewModel: ObservableObject {
     func toggleListening() {
         if state == .listening || speechManager.isListening || speechManager.isPreparingMic {
             listenRequest += 1
+            conversationActive = false
+            VoiceLog.shared.add("You tapped stop")
             awaitingVoiceQuestion = false
             speechManager.stopListening()
             state = .idle
@@ -373,10 +395,14 @@ class SessionViewModel: ObservableObject {
         }
     }
 
-    func startListening() {
+    /// `followUp`: listening again by itself right after an answer (stops quietly if
+    /// you say nothing). A tap starts a new conversation.
+    func startListening(followUp: Bool = false) {
         if speechManager.isSpeaking {
             speechManager.stopSpeaking()
         }
+        if !followUp { conversationActive = true }
+        listeningIsFollowUp = followUp
         listenRequest += 1
         let request = listenRequest
         awaitingVoiceQuestion = true
@@ -386,7 +412,7 @@ class SessionViewModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self, request == self.listenRequest else { return }
             do {
-                let source = try await self.speechManager.startListening()
+                let source = try await self.speechManager.startListening(followUp: followUp)
                 if glassesMode, source == .iPhone {
                     let reason = AudioSessionManager.shared.lastFallbackReason ?? ""
                     self.errorMessage = "Glasses mic not available, using the iPhone mic. \(reason)"
@@ -419,6 +445,8 @@ class SessionViewModel: ObservableObject {
         speechManager.onListeningTimedOut = { [weak self] in
             Task { @MainActor in
                 guard let self, self.state == .listening else { return }
+                // Nothing said: the conversation is over until you tap again.
+                self.conversationActive = false
                 self.awaitingVoiceQuestion = false
                 self.state = self.isConnected ? .idle : .disconnected
             }
@@ -429,6 +457,7 @@ class SessionViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .audioInterruptionBegan)
             .sink { [weak self] _ in
                 self?.listenRequest += 1
+                self?.conversationActive = false
                 self?.awaitingVoiceQuestion = false
                 self?.speechManager.stopListening()
                 self?.speechManager.stopSpeaking()
@@ -448,8 +477,9 @@ class SessionViewModel: ObservableObject {
         guard !isProcessing else { return }
         isProcessing = true
 
-        // STORMBREAKER: one question per tap — the mic turns off once you've asked.
+        // STORMBREAKER: the mic turns off while Claude answers.
         speechManager.stopListening()
+        VoiceLog.shared.add("Heard: \"\(text.prefix(80))\"")
         transcript.append(TranscriptMessage(role: .user, text: text))
         currentTranscription = ""
         state = .thinking
@@ -463,6 +493,9 @@ class SessionViewModel: ObservableObject {
         // (QR Scanner mode always does). Otherwise the camera stays off.
         let wantsPhoto = keepCameraOn || Self.questionNeedsPhoto(text)
         let image: Data? = wantsPhoto ? await captureFrameOnDemand() : nil
+        VoiceLog.shared.add(wantsPhoto
+            ? (image != nil ? "Photo taken (\(image!.count / 1024) KB), sending" : "No photo, sending text only")
+            : "Sending (no photo needed)")
         let source: String = activeFrameSource == .iPhone ? "iphone" : "rayban"
 
         if bridge.mode == .channel {
@@ -527,9 +560,18 @@ class SessionViewModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self, self.state == .speaking else { return }
-                self.state = self.isConnected ? .idle : .disconnected
+                self.answerFinished()
             }
             .store(in: &cancellables)
+    }
+
+    /// The answer has been spoken. In a conversation, listen for a follow-up
+    /// (like Meta AI); otherwise the mic stays off.
+    func answerFinished() {
+        state = isConnected ? .idle : .disconnected
+        guard conversationActive, isConnected, !isProcessing else { return }
+        VoiceLog.shared.add("Listening for a follow-up (\(Int(speechManager.followUpTime)) s)")
+        startListening(followUp: true)
     }
 
     func resetConversation() async {

@@ -86,35 +86,50 @@ class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
     static let shared = AudioDataPlayer()
     private var player: AVAudioPlayer?
     private var completion: (() -> Void)?
+    /// Bumped by every play/stop, so a stopped answer can't start playing late.
+    private var playToken = 0
 
     func play(data: Data, completion: @escaping () -> Void) {
+        playToken += 1
+        let token = playToken
         self.completion = completion
-
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
-
-            player = try AVAudioPlayer(data: data)
-            player?.delegate = self
-            player?.play()
-        } catch {
-            print("[AudioPlayer] Error: \(error)")
-            completion()
+        Task { @MainActor in
+            // STORMBREAKER: in glasses mode, wait for the glasses to leave call mode first.
+            let route = await AudioSessionManager.shared.prepareForPlayback()
+            guard token == self.playToken else { return }
+            do {
+                let newPlayer = try AVAudioPlayer(data: data)
+                newPlayer.delegate = self
+                self.player = newPlayer
+                if newPlayer.play() {
+                    VoiceLog.shared.add("Answer playing \(route)")
+                } else {
+                    VoiceLog.shared.add("Answer couldn't play (\(route))")
+                    self.finish()
+                }
+            } catch {
+                VoiceLog.shared.add("Answer couldn't play: \(error.localizedDescription)")
+                self.finish()
+            }
         }
     }
 
+    private func finish() {
+        let done = completion
+        completion = nil
+        done?()
+    }
+
     func stop() {
+        playToken += 1
         player?.stop()
         player = nil
-        completion?()
-        completion = nil
+        finish()
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor in
-            self.completion?()
-            self.completion = nil
+            self.finish()
         }
     }
 }
@@ -131,6 +146,10 @@ class SpeechManager: NSObject, ObservableObject {
     @Published private(set) var isPreparingMic: Bool = false
     /// Which mic is live while listening (nil when not listening).
     @Published private(set) var micSource: MicSource?
+    /// 0...1 sound level while listening, for the bar on screen.
+    @Published private(set) var inputLevel: Double = 0
+    /// Set when the glasses mic gave no sound and the iPhone mic took over for this question.
+    @Published private(set) var micNote: String?
 
     // STT
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -160,7 +179,20 @@ class SpeechManager: NSObject, ObservableObject {
     // recognition can never send a question you didn't ask.
     private var listenGeneration = 0
     private var maxListenTimer: Timer?
-    private let maxListenTime: TimeInterval = 20
+    /// Longest a single question may run.
+    private let maxListenTime: TimeInterval = 30
+    /// Stop if nothing at all is said within this time (after a tap).
+    private let noSpeechTime: TimeInterval = 20
+    /// Follow-up window after an answer: stop if nothing is said within this time.
+    let followUpTime: TimeInterval = 8
+    private var noSpeechTimer: Timer?
+    private var levelTimer: Timer?
+    private let levelMeter = LevelMeter()
+    private var listenStartedAt = Date()
+    private var soundChecked = false
+    private var heardWords = false
+    private var engineRebuilds = 0
+    private var isRebuildingEngine = false
     private var pauseThreshold: TimeInterval = 1.5
     var onSpeechPause: ((String) -> Void)?
     var onSpeechFinished: (() -> Void)?
@@ -206,9 +238,11 @@ class SpeechManager: NSObject, ObservableObject {
 
     /// Listen for one question. In glasses mode this first puts the glasses in call mode
     /// and waits until iOS confirms their mic is live (see AudioSessionManager).
+    /// `followUp`: listening again right after an answer; stops quietly after
+    /// `followUpTime` if nothing is said.
     /// Throws CancellationError if you tapped stop while the mic was getting ready.
     @discardableResult
-    func startListening() async throws -> MicSource {
+    func startListening(followUp: Bool = false) async throws -> MicSource {
         if isSpeaking {
             let before = listenGeneration
             stopSpeaking()
@@ -223,6 +257,8 @@ class SpeechManager: NSObject, ObservableObject {
         let generation = listenGeneration
         isPreparingMic = true
         micSessionOpen = true
+        micNote = nil
+        let askedAt = Date()
 
         let source = await prepareMic()
 
@@ -232,64 +268,98 @@ class SpeechManager: NSObject, ObservableObject {
             if !micSessionOpen { AudioSessionManager.shared.listeningEnded() }
             throw CancellationError()
         }
-        isPreparingMic = false
+        let took = String(format: "%.1f", Date().timeIntervalSince(askedAt))
+        var line = "\(followUp ? "Follow-up" : "Tap"): mic ready: \(source.rawValue) (\(took) s)"
+        if AudioSessionManager.shared.useGlassesAudio, source == .iPhone,
+           let reason = AudioSessionManager.shared.lastFallbackReason {
+            line += ". Glasses mic not offered. \(reason)"
+        }
+        VoiceLog.shared.add(line)
 
         do {
-            try startRecognition(generation: generation)
+            try await startRecognition(source: source, generation: generation,
+                                       noSpeechTimeout: followUp ? followUpTime : noSpeechTime)
+        } catch is CancellationError {
+            if !micSessionOpen { AudioSessionManager.shared.listeningEnded() }
+            throw CancellationError()
         } catch {
+            VoiceLog.shared.add("Recorder failed: \(error.localizedDescription)")
             stopListening()
             throw error
         }
+        isPreparingMic = false
         micSource = source
-        print("[Speech] Listening on \(source.rawValue)")
         return source
     }
 
-    private func startRecognition(generation: Int) throws {
+    private func startRecognition(source: MicSource, generation: Int, noSpeechTimeout: TimeInterval) async throws {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
-
-        if speechRecognizer?.supportsOnDeviceRecognition == true {
+        // The glasses' call-mode audio is narrowband (8–16 kHz); Apple's on-device recognizer
+        // often returns nothing for it, so glasses questions use Apple's normal (online) recognizer.
+        if source == .iPhone, speechRecognizer?.supportsOnDeviceRecognition == true {
             request.requiresOnDeviceRecognition = true
         }
-
         recognitionRequest = request
+        levelMeter.reset()
+        heardWords = false
+        soundChecked = false
+        engineRebuilds = 0
 
-        let engine = AVAudioEngine()
+        let engine = try await makeRunningEngine(request: request, generation: generation)
         audioEngine = engine
-        try installTap(on: engine, request: request)
-        engine.prepare()
-        try engine.start()
-
-        // If the route changes mid-question (e.g. the glasses settle on another sample rate),
-        // iOS stops the engine. Meta's guide: reinstall the tap with the new format and restart.
-        engineConfigObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.restartEngineAfterRouteChange(generation: generation)
-            }
-        }
+        observeConfigurationChanges(of: engine, generation: generation)
 
         recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
                 guard let self, self.isListening, generation == self.listenGeneration else { return }
                 if let result {
-                    self.transcribedText = result.bestTranscription.formattedString
+                    let text = result.bestTranscription.formattedString
+                    if !text.isEmpty, !self.heardWords {
+                        self.heardWords = true
+                        self.noSpeechTimer?.invalidate()
+                        self.noSpeechTimer = nil
+                    }
+                    self.transcribedText = text
                     self.resetSilenceTimer()
                     if result.isFinal { self.handleFinalResult() }
                 }
-                if error != nil { self.stopListening() }
+                if let error {
+                    let hasText = !self.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hasText {
+                        self.handleSpeechPause()
+                    } else {
+                        VoiceLog.shared.add("Recognizer stopped: \(error.localizedDescription)")
+                        self.stopListening()
+                        self.onListeningTimedOut?()
+                    }
+                }
             }
         }
 
         isListening = true
         transcribedText = ""
+        listenStartedAt = Date()
 
-        // Never leave the mic on: stop after maxListenTime even if nothing was said.
+        // Sound level for the screen, and one check after 2.5 s that sound is arriving at all.
+        levelTimer?.invalidate()
+        levelTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.levelTick(generation: generation) }
+        }
+
+        // Nothing said at all: stop (after a tap: 20 s; follow-up: 8 s).
+        noSpeechTimer?.invalidate()
+        noSpeechTimer = Timer.scheduledTimer(withTimeInterval: noSpeechTimeout, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isListening, generation == self.listenGeneration, !self.heardWords else { return }
+                VoiceLog.shared.add("Nothing said for \(Int(noSpeechTimeout)) s — mic off")
+                self.stopListening()
+                self.onListeningTimedOut?()
+            }
+        }
+
+        // Never leave the mic on: hard stop after maxListenTime.
         maxListenTimer?.invalidate()
         maxListenTimer = Timer.scheduledTimer(withTimeInterval: maxListenTime, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -304,44 +374,99 @@ class SpeechManager: NSObject, ObservableObject {
         }
     }
 
-    /// Tap the recorder's input with whatever format the live mic has right now
-    /// (iPhone mic = 48 kHz, glasses call mode = 16 kHz or 8 kHz).
-    private func installTap(on engine: AVAudioEngine, request: SFSpeechAudioBufferRecognitionRequest) throws {
-        let inputNode = engine.inputNode
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
-
-        // Guard against zero-channel format (no mic, or a route still switching)
-        guard recordingFormat.channelCount > 0, recordingFormat.sampleRate > 0 else {
-            throw NSError(domain: "SpeechManager", code: -1,
-                         userInfo: [NSLocalizedDescriptionKey: "Audio input not ready — try again"])
+    /// Builds and starts a recorder once the mic has finished switching.
+    ///
+    /// The recorder's input format must match the live hardware rate, otherwise iOS's
+    /// audio engine throws an exception and the app crashes. Right after the glasses
+    /// switch into call mode the rate is still changing (48 kHz → 16 kHz), so wait until
+    /// the input format and the session agree, using a brand-new engine each try.
+    private func makeRunningEngine(request: SFSpeechAudioBufferRecognitionRequest, generation: Int) async throws -> AVAudioEngine {
+        let session = AVAudioSession.sharedInstance()
+        let attempts = 6
+        var lastProblem = "no usable mic input"
+        for attempt in 1...attempts {
+            guard generation == listenGeneration else { throw CancellationError() }
+            let engine = AVAudioEngine()
+            let input = engine.inputNode
+            let format = input.inputFormat(forBus: 0)
+            let valid = format.sampleRate > 0 && format.channelCount > 0
+            let settled = abs(format.sampleRate - session.sampleRate) < 1
+            // On the last try accept any valid format (what Meta's sample does).
+            if valid && (settled || attempt == attempts) {
+                let meter = levelMeter
+                input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+                    request.append(buffer)
+                    meter.record(peak: LevelMeter.peak(of: buffer))
+                }
+                engine.prepare()
+                do {
+                    try engine.start()
+                    VoiceLog.shared.add("Recorder on: \(Int(format.sampleRate)) Hz, \(format.channelCount) ch, input \(session.currentRoute.inputs.first?.portName ?? "?")")
+                    return engine
+                } catch {
+                    input.removeTap(onBus: 0)
+                    lastProblem = error.localizedDescription
+                }
+            } else {
+                lastProblem = valid
+                    ? "mic still switching (\(Int(format.sampleRate)) vs \(Int(session.sampleRate)) Hz)"
+                    : "no usable mic input"
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
+        throw NSError(domain: "SpeechManager", code: -1,
+                      userInfo: [NSLocalizedDescriptionKey: "Audio input not ready — try again (\(lastProblem))"])
+    }
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { buffer, _ in
-            request.append(buffer)
+    // If the route changes mid-question (e.g. the glasses settle on another sample rate),
+    // iOS stops the engine. Build a fresh one for the new route (at most 3 times per question).
+    private func observeConfigurationChanges(of engine: AVAudioEngine, generation: Int) {
+        if let observer = engineConfigObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.rebuildEngine(generation: generation, reason: "audio route changed")
+            }
         }
     }
 
-    private func restartEngineAfterRouteChange(generation: Int) {
-        guard isListening, generation == listenGeneration,
-              let engine = audioEngine, let request = recognitionRequest else { return }
-        print("[Speech] Audio route changed while listening — restarting recorder")
-        engine.inputNode.removeTap(onBus: 0)
-        do {
-            try installTap(on: engine, request: request)
-            engine.prepare()
-            try engine.start()
-        } catch {
-            print("[Speech] Couldn't restart recorder: \(error)")
+    private func rebuildEngine(generation: Int, reason: String) async {
+        guard isListening, generation == listenGeneration, !isRebuildingEngine,
+              let request = recognitionRequest else { return }
+        guard engineRebuilds < 3 else {
+            VoiceLog.shared.add("Recorder: route kept changing — stopped")
             stopListening()
+            onListeningTimedOut?()
+            return
+        }
+        engineRebuilds += 1
+        isRebuildingEngine = true
+        defer { isRebuildingEngine = false }
+        VoiceLog.shared.add("Recorder restart: \(reason)")
+        tearDownEngine()
+        do {
+            let engine = try await makeRunningEngine(request: request, generation: generation)
+            guard isListening, generation == listenGeneration else {
+                engine.stop()
+                engine.inputNode.removeTap(onBus: 0)
+                return
+            }
+            audioEngine = engine
+            observeConfigurationChanges(of: engine, generation: generation)
+        } catch {
+            guard generation == listenGeneration else { return }
+            VoiceLog.shared.add("Recorder restart failed: \(error.localizedDescription)")
+            stopListening()
+            onListeningTimedOut?()
         }
     }
 
-    func stopListening() {
-        listenGeneration += 1
-        silenceTimer?.invalidate()
-        silenceTimer = nil
-        maxListenTimer?.invalidate()
-        maxListenTimer = nil
+    private func tearDownEngine() {
         if let observer = engineConfigObserver {
             NotificationCenter.default.removeObserver(observer)
             engineConfigObserver = nil
@@ -351,6 +476,59 @@ class SpeechManager: NSObject, ObservableObject {
             engine.inputNode.removeTap(onBus: 0)
             audioEngine = nil
         }
+    }
+
+    private func levelTick(generation: Int) {
+        guard isListening, generation == listenGeneration else { return }
+        let reading = levelMeter.read()
+        inputLevel = LevelMeter.barLevel(peak: reading.lastPeak)
+        guard !soundChecked, Date().timeIntervalSince(listenStartedAt) >= 2.5 else { return }
+        soundChecked = true
+        VoiceLog.shared.add("Sound check (\(micSource?.rawValue ?? "?")): \(reading.buffers) buffers, loudest \(String(format: "%.4f", reading.maxPeak))")
+        if micSource == .glasses, !heardWords, LevelMeter.isDeadInput(reading) {
+            Task { await self.switchToPhoneMic(generation: generation) }
+        }
+    }
+
+    /// The glasses mic delivered no sound at all: keep the question going on the iPhone mic.
+    private func switchToPhoneMic(generation: Int) async {
+        guard isListening, generation == listenGeneration, let request = recognitionRequest else { return }
+        VoiceLog.shared.add("Glasses mic gave no sound — switching to iPhone mic")
+        isRebuildingEngine = true
+        defer { isRebuildingEngine = false }
+        tearDownEngine()
+        AudioSessionManager.shared.configureForPhoneMic()
+        do {
+            let engine = try await makeRunningEngine(request: request, generation: generation)
+            guard isListening, generation == listenGeneration else {
+                engine.stop()
+                engine.inputNode.removeTap(onBus: 0)
+                return
+            }
+            audioEngine = engine
+            observeConfigurationChanges(of: engine, generation: generation)
+            micSource = .iPhone
+            micNote = "Glasses mic gave no sound, using the iPhone mic."
+            levelMeter.reset()
+        } catch {
+            guard generation == listenGeneration else { return }
+            VoiceLog.shared.add("iPhone mic failed too: \(error.localizedDescription)")
+            stopListening()
+            onListeningTimedOut?()
+        }
+    }
+
+    func stopListening() {
+        listenGeneration += 1
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        maxListenTimer?.invalidate()
+        maxListenTimer = nil
+        noSpeechTimer?.invalidate()
+        noSpeechTimer = nil
+        levelTimer?.invalidate()
+        levelTimer = nil
+        tearDownEngine()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
@@ -358,6 +536,7 @@ class SpeechManager: NSObject, ObservableObject {
         isListening = false
         isPreparingMic = false
         micSource = nil
+        inputLevel = 0
         transcribedText = ""
         if micSessionOpen {
             micSessionOpen = false
